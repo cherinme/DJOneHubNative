@@ -100,6 +100,14 @@ API 模型与端点已通过无硬件环境自动验证（`app/Tests/APIProbe`�
 - [`docs/MODULE_RESEARCH.md`](docs/MODULE_RESEARCH.md)：模块识别、USB ID 恢复、语音调查与 AT 指令
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：架构、关键设计决策与开发记录
 
+## 本地热点与局域网服务互通（扩展功能）
+
+侧边栏新增「本地热点」工作台，并在菜单栏面板提供状态入口：
+
+- **低功耗本地 Wi-Fi 热点**：基于 macOS 原生 SoftAP (`ap1` + `bridge100`) 与 `SCPreferences`，自动优先选择已连接的 4G 模块或在线物理有线网卡作为上游（自动跳过 VPN / `utun*`），支持 **低功耗 2.4 GHz (20 MHz)** 与 **高速 5 GHz** 切换、无人连接自动关闭以及关闭后自动断电 Wi-Fi 网卡（0 mW 零待机功耗）。
+- **O+互联与局域网发现互通**：内置事件驱动的零空闲 CPU 组播中继（支持 `239.255.255.250:10150/10160` O+互联、`1900` SSDP 与 `224.0.0.167:53317` LocalSend，带 64 位 FNV-1a 防环去重）以及全链路互通体检（自动检测代理/TUN 路由冲突并生成跳过规则）。
+- **仅本机服务 (`127.0.0.1`) 安全暴露**：可将本机仅监听 `127.0.0.1` 的 TCP 服务按需转发且**严格仅绑定到热点网桥 IP**，绝不暴露给外网；同时提供手机扫码直连 Wi-Fi 二维码。
+
 ## 许可证
 
 本项目继承上游的 PolyForm Noncommercial License 1.0.0，仅限非商业用途，并保留上游声明 `Copyright iniwex5 (https://github.com/iniwex5/vohive)`。详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

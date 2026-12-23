@@ -7,6 +7,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case calls = "通话"
     case esim = "eSIM 卡片"
     case routing = "应用分流"
+    case hotspot = "本地热点"
     case ai = "AI 与 CLI"
     case debug = "调试与诊断"
     case about = "关于与更新"
@@ -20,6 +21,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .calls: return "phone.fill"
         case .esim: return "simcard.fill"
         case .routing: return "point.3.connected.trianglepath.dotted"
+        case .hotspot: return "wifi.router.fill"
         case .ai: return "lock.shield.fill"
         case .debug: return "terminal.fill"
         case .about: return "info.circle"
@@ -62,6 +64,8 @@ struct ContentView: View {
             switch selection ?? .home {
             case .home:
                 HomeView()
+            case .hotspot:
+                LocalHotspotView()
             case .about:
                 AboutView()
             case .ai:
@@ -146,6 +150,7 @@ struct ContentView: View {
         case .calls: CallView()
         case .esim: ESIMView()
         case .routing: TrafficRoutingView()
+        case .hotspot: LocalHotspotView()
         case .ai: AIIntegrationView()
         case .debug: DiagnosticsView()
         case .about: AboutView()

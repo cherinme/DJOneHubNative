@@ -70,6 +70,10 @@ enum DJOneHubNativeApp {
     /// SwiftUI 生命周期前选择对应的 App 声明。
     @MainActor
     static func main() {
+        // 内部提权入口：由「本地热点」通过管理员授权调用，直接执行系统共享配置后退出，不启动 GUI
+        if let exitCode = HotspotManager.handlePrivilegedCLIIfRequested() {
+            exit(exitCode)
+        }
         if #available(macOS 15.0, *), AppRuntimeConfiguration.usesModernSceneLifecycle {
             ModernDJOneHubNativeApp.main()
         } else {
@@ -86,6 +90,7 @@ private final class AppDependencies: ObservableObject {
     let attentionStore: AttentionStore
     let updateChecker: UpdateChecker
     let cliIntegration: CLIIntegrationManager
+    let hotspotStore: LocalHotspotStore
 
     init() {
         let backend = BackendProcess.shared
@@ -95,6 +100,7 @@ private final class AppDependencies: ObservableObject {
         attentionStore = .shared
         updateChecker = .shared
         cliIntegration = CLIIntegrationManager()
+        hotspotStore = LocalHotspotStore()
     }
 }
 
@@ -143,7 +149,8 @@ private struct DJOneHubMenuBarScene: Scene {
                 smsStore: dependencies.smsStore,
                 attentionStore: dependencies.attentionStore,
                 updateChecker: dependencies.updateChecker,
-                cliIntegration: dependencies.cliIntegration)
+                cliIntegration: dependencies.cliIntegration,
+                hotspotStore: dependencies.hotspotStore)
         } label: {
             MenuBarStatusLabel(
                 appDelegate: appDelegate,
@@ -167,9 +174,11 @@ private struct MainAppContent: View {
             .environmentObject(dependencies.attentionStore)
             .environmentObject(dependencies.updateChecker)
             .environmentObject(dependencies.cliIntegration)
+            .environmentObject(dependencies.hotspotStore)
             .frame(minWidth: 760, minHeight: 480)
             .onAppear {
                 appDelegate.bindDashboardStore(dependencies.store)
+                appDelegate.bindHotspotStore(dependencies.hotspotStore)
             }
     }
 }
@@ -180,6 +189,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
 {
     @Published private(set) var menuBarPresentation = MenuBarPresentation.loading
     private weak var dashboardStore: DashboardStore?
+    private weak var hotspotStore: LocalHotspotStore?
     private var statusCancellables = Set<AnyCancellable>()
     private var previousTrafficSample: TrafficCounterSample?
     private var downloadBytesPerSecond: Double?
@@ -579,7 +589,12 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
         false
     }
 
+    func bindHotspotStore(_ store: LocalHotspotStore) {
+        hotspotStore = store
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        hotspotStore?.stopBackgroundServices()
         BackendProcess.shared.stop()
     }
 
@@ -770,6 +785,7 @@ private struct MenuBarDashboardPanel: View {
     @ObservedObject var attentionStore: AttentionStore
     @ObservedObject var updateChecker: UpdateChecker
     @ObservedObject var cliIntegration: CLIIntegrationManager
+    @ObservedObject var hotspotStore: LocalHotspotStore
 
     @AppStorage(MenuBarDisplayOptions.showSignalKey) private var menuBarShowSignal = false
     @AppStorage(MenuBarDisplayOptions.showDownloadKey) private var menuBarShowDownload = false
@@ -813,11 +829,23 @@ private struct MenuBarDashboardPanel: View {
         .frame(width: 224)
         .onAppear {
             appDelegate.bindDashboardStore(store)
+            appDelegate.bindHotspotStore(hotspotStore)
             cliIntegration.refreshInstallationState()
+            hotspotStore.refreshAll(runDoctor: false)
             autoLaunchEnabled = AutoLaunch.isEnabled
             if case .running = backend.state {
                 refreshRoutingStatus()
                 routingStore.beginPolling()
+            }
+        }
+        .onChange(of: routingStore.preflight?.moduleInterface?.name) { name in
+            if let name, !name.isEmpty {
+                hotspotStore.preferredModuleInterface = name
+            }
+        }
+        .onChange(of: routingStore.runtime.moduleInterface?.name) { name in
+            if let name, !name.isEmpty {
+                hotspotStore.preferredModuleInterface = name
             }
         }
         .onDisappear {
@@ -1000,6 +1028,27 @@ private struct MenuBarDashboardPanel: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Button {
+                MainWindowRequestCenter.shared.requestOpen(destination: .hotspot)
+                showMainWindow()
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("本地热点")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Spacer(minLength: 6)
+
+                    Text(hotspotStore.menuBarStatusText)
+                        .font(.caption)
+                        .foregroundStyle(hotspotStore.status.isHotspotRunning ? Color.green : Color.secondary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击打开「本地热点」管理与 O+互联互通面板")
         }
         .padding(.vertical, 9)
         .help(routingStore.errorMessage ?? routingDetailText ?? routingStatusText)

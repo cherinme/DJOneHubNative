@@ -40,6 +40,11 @@
 		E0A176B7AED47B544F0DED92 /* Ringtones in Resources */ = {isa = PBXBuildFile; fileRef = 34932915608A3DAB57EDF189 /* Ringtones */; };
 		E7EBC99E07FAFF36998EB28F /* UnixSocketURLProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F658F8040ABB05665E2861A /* UnixSocketURLProtocol.swift */; };
 		E9BF9071087C70A15FDCE7FF /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5511AFD27D1673297909199E /* APIClient.swift */; };
+		F101A0010000000000000001 /* LocalHotspotModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000001 /* LocalHotspotModels.swift */; };
+		F101A0010000000000000002 /* LocalHotspotNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000002 /* LocalHotspotNetwork.swift */; };
+		F101A0010000000000000003 /* LocalHotspotServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000003 /* LocalHotspotServices.swift */; };
+		F101A0010000000000000004 /* LocalHotspotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000004 /* LocalHotspotStore.swift */; };
+		F101A0010000000000000005 /* LocalHotspotView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000005 /* LocalHotspotView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -76,6 +81,11 @@
 		F2E57514CD06B3BE5E853F33 /* IncomingCallCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingCallCard.swift; sourceTree = "<group>"; };
 		FB2AA62D9556A49059333C15 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
 		FCF20520A20CFDC1ACF07AF4 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
+		F102A0010000000000000001 /* LocalHotspotModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotModels.swift; sourceTree = "<group>"; };
+		F102A0010000000000000002 /* LocalHotspotNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotNetwork.swift; sourceTree = "<group>"; };
+		F102A0010000000000000003 /* LocalHotspotServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotServices.swift; sourceTree = "<group>"; };
+		F102A0010000000000000004 /* LocalHotspotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotStore.swift; sourceTree = "<group>"; };
+		F102A0010000000000000005 /* LocalHotspotView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -129,6 +139,7 @@
 				C5FE558AD4FEF1919375198D /* SMSStore.swift */,
 				8F658F8040ABB05665E2861A /* UnixSocketURLProtocol.swift */,
 				E6A07D7E5C03CF4CC05E28A3 /* UpdateChecker.swift */,
+				F103A0010000000000000001 /* Hotspot */,
 				CA27A747353F02B60264B190 /* Views */,
 			);
 			path = Sources;
@@ -161,10 +172,22 @@
 				FCF20520A20CFDC1ACF07AF4 /* DiagnosticsView.swift */,
 				2726B5DD5C2CB2DB372DDF46 /* ESIMView.swift */,
 				DC11388FA67B835A55D6B961 /* HomeView.swift */,
+				F102A0010000000000000005 /* LocalHotspotView.swift */,
 				1FE8CEA7FD366A18D63D79BB /* SMSView.swift */,
 				BBEB127E5FB81A8F005E5AD4 /* TrafficRoutingView.swift */,
 			);
 			path = Views;
+			sourceTree = "<group>";
+		};
+		F103A0010000000000000001 /* Hotspot */ = {
+			isa = PBXGroup;
+			children = (
+				F102A0010000000000000001 /* LocalHotspotModels.swift */,
+				F102A0010000000000000002 /* LocalHotspotNetwork.swift */,
+				F102A0010000000000000003 /* LocalHotspotServices.swift */,
+				F102A0010000000000000004 /* LocalHotspotStore.swift */,
+			);
+			path = Hotspot;
 			sourceTree = "<group>";
 		};
 		FFA71028079A9414E7B99A13 /* Resources */ = {
@@ -306,6 +329,11 @@
 				32737C7137357EA4DB902286 /* TrafficRoutingView.swift in Sources */,
 				E7EBC99E07FAFF36998EB28F /* UnixSocketURLProtocol.swift in Sources */,
 				3D8A2111B885E70C6147874B /* UpdateChecker.swift in Sources */,
+				F101A0010000000000000001 /* LocalHotspotModels.swift in Sources */,
+				F101A0010000000000000002 /* LocalHotspotNetwork.swift in Sources */,
+				F101A0010000000000000003 /* LocalHotspotServices.swift in Sources */,
+				F101A0010000000000000004 /* LocalHotspotStore.swift in Sources */,
+				F101A0010000000000000005 /* LocalHotspotView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
