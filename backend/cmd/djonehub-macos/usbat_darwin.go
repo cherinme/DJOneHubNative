@@ -35,6 +35,8 @@ var usbDeviceIDs = [][2]uint16{
 type usbAT struct {
 	ctx         *C.libusb_context
 	handle      *C.libusb_device_handle
+	vendorID    uint16
+	productID   uint16
 	iface       int
 	endpointIn  byte
 	endpointOut byte
@@ -61,7 +63,7 @@ func openDJIUSBAT() (*usbAT, error) {
 			}
 			continue
 		}
-		dev, err := probeUSBATHandle(ctx, handle)
+		dev, err := probeUSBATHandle(ctx, handle, ids[0], ids[1])
 		if err == nil {
 			return dev, nil
 		}
@@ -76,7 +78,7 @@ func openDJIUSBAT() (*usbAT, error) {
 }
 
 // probeUSBATHandle 在已打开的 USB 设备上探测 AT bulk 接口
-func probeUSBATHandle(ctx *C.libusb_context, handle *C.libusb_device_handle) (*usbAT, error) {
+func probeUSBATHandle(ctx *C.libusb_context, handle *C.libusb_device_handle, vendorID, productID uint16) (*usbAT, error) {
 	candidates, err := usbATCandidates(handle)
 	if err != nil {
 		return nil, err
@@ -90,6 +92,8 @@ func probeUSBATHandle(ctx *C.libusb_context, handle *C.libusb_device_handle) (*u
 		dev := &usbAT{
 			ctx:         ctx,
 			handle:      handle,
+			vendorID:    vendorID,
+			productID:   productID,
 			iface:       candidate.iface,
 			endpointIn:  candidate.endpointIn,
 			endpointOut: candidate.endpointOut,
@@ -344,8 +348,12 @@ func (u *usbAT) Description() string {
 	if u == nil {
 		return "USB AT"
 	}
-	return fmt.Sprintf("USB AT · 2ca3:4006 interface %d out 0x%02x in 0x%02x",
-		u.iface, u.endpointOut, u.endpointIn)
+	vid, pid := u.vendorID, u.productID
+	if vid == 0 && pid == 0 {
+		vid, pid = djiUSBVendorID, djiUSBProductID
+	}
+	return fmt.Sprintf("USB AT · %04x:%04x interface %d out 0x%02x in 0x%02x",
+		vid, pid, u.iface, u.endpointOut, u.endpointIn)
 }
 
 func (u *usbAT) bulkWriteLocked(endpoint byte, payload []byte, timeout time.Duration) error {

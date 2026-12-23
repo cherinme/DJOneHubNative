@@ -45,6 +45,15 @@ jobs:
           make install >/dev/null
           lipo -info "$RUNNER_TEMP/libusb/lib/libusb-1.0.0.dylib"
 
+      - name: Run USB discovery unit tests
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/libusb/lib/pkgconfig
+          CGO_CFLAGS: -mmacosx-version-min=13.0
+          CGO_LDFLAGS: -mmacosx-version-min=13.0
+        run: |
+          cd backend
+          go test -v -run TestParseDJIUSBDevice ./cmd/djonehub-macos
+
       - name: Build apps
         env:
           PKG_CONFIG_PATH: ${{ runner.temp }}/libusb/lib/pkgconfig

@@ -511,40 +511,95 @@ func portScore(port string) int {
 	return 0
 }
 
+func supportedUSBDevicePriority(vendorID, productID int) int {
+	switch {
+	case vendorID == 0x2ca3 && productID == 0x4006:
+		return 3
+	case vendorID == 0x2ca3:
+		return 2
+	case vendorID == 0x2c7c && productID == 0x0125:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func discoverDJIUSBDevice() *usbDeviceStatus {
 	out, err := exec.Command("ioreg", "-r", "-c", "IOUSBHostInterface", "-l", "-w", "0").Output()
 	if err != nil {
 		return nil
 	}
+	return parseDJIUSBDeviceFromIOReg(string(out))
+}
 
-	var device *usbDeviceStatus
-	for _, block := range strings.Split(string(out), "\n\n") {
+func parseDJIUSBDeviceFromIOReg(out string) *usbDeviceStatus {
+	type usbDeviceCandidate struct {
+		priority int
+		order    int
+		device   *usbDeviceStatus
+		seen     map[int]bool
+	}
+	type usbDeviceKey struct {
+		vendorID   int
+		productID  int
+		locationID string
+	}
+
+	candidates := make(map[usbDeviceKey]*usbDeviceCandidate)
+	order := 0
+
+	for _, block := range strings.Split(out, "\n\n") {
 		vendorID, okVendor := intProperty(block, "idVendor")
 		productID, okProduct := intProperty(block, "idProduct")
-		if !okVendor || !okProduct || vendorID != 0x2ca3 {
+		priority := supportedUSBDevicePriority(vendorID, productID)
+		if !okVendor || !okProduct || priority == 0 {
 			continue
 		}
-		if device == nil {
-			device = &usbDeviceStatus{
+		locationID := formatHexProperty(block, "locationID")
+		key := usbDeviceKey{
+			vendorID:   vendorID,
+			productID:  productID,
+			locationID: locationID,
+		}
+		cand := candidates[key]
+		if cand == nil {
+			device := &usbDeviceStatus{
 				Product:    stringProperty(block, "USB Product Name"),
 				Vendor:     stringProperty(block, "USB Vendor Name"),
 				VendorID:   fmt.Sprintf("%04x", vendorID),
 				ProductID:  fmt.Sprintf("%04x", productID),
-				LocationID: formatHexProperty(block, "locationID"),
+				LocationID: locationID,
 				Speed:      usbSpeedName(intPropertyOrZero(block, "USBSpeed")),
 				Mode:       "vendor-specific USB mode",
 			}
 			if strings.TrimSpace(device.Product) == "" {
-				device.Product = "DJI 4G Module"
+				if vendorID == 0x2c7c {
+					device.Product = "Quectel 4G Module"
+				} else {
+					device.Product = "DJI 4G Module"
+				}
 			}
 			if strings.TrimSpace(device.Vendor) == "" {
-				device.Vendor = "DJI"
+				if vendorID == 0x2c7c {
+					device.Vendor = "Quectel"
+				} else {
+					device.Vendor = "DJI"
+				}
 			}
+			cand = &usbDeviceCandidate{
+				priority: priority,
+				order:    order,
+				device:   device,
+				seen:     make(map[int]bool),
+			}
+			candidates[key] = cand
+			order++
 		}
 		ifaceNumber, okIface := intProperty(block, "bInterfaceNumber")
-		if !okIface {
+		if !okIface || cand.seen[ifaceNumber] {
 			continue
 		}
+		cand.seen[ifaceNumber] = true
 		iface := usbInterfaceStatus{
 			Number:    ifaceNumber,
 			Class:     intPropertyOrZero(block, "bInterfaceClass"),
@@ -552,11 +607,21 @@ func discoverDJIUSBDevice() *usbDeviceStatus {
 			Protocol:  intPropertyOrZero(block, "bInterfaceProtocol"),
 			Endpoints: intPropertyOrZero(block, "bNumEndpoints"),
 		}
-		device.Interfaces = append(device.Interfaces, iface)
+		cand.device.Interfaces = append(cand.device.Interfaces, iface)
 	}
-	if device == nil {
+
+	var best *usbDeviceCandidate
+	for _, cand := range candidates {
+		if best == nil ||
+			cand.priority > best.priority ||
+			(cand.priority == best.priority && cand.order < best.order) {
+			best = cand
+		}
+	}
+	if best == nil {
 		return nil
 	}
+	device := best.device
 	sort.SliceStable(device.Interfaces, func(i, j int) bool {
 		return device.Interfaces[i].Number < device.Interfaces[j].Number
 	})
