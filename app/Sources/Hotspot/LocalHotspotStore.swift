@@ -99,6 +99,13 @@ final class LocalHotspotStore: ObservableObject {
                 guard let self else { return }
                 self.status = st
                 self.upstreams = ups
+                if let savedID = self.config.upstreamServiceID,
+                   !savedID.isEmpty,
+                   !ups.contains(where: { $0.serviceID == savedID && $0.isEligibleHotspotUpstream }) {
+                    // Self-heal stale service IDs left over from inactive Network Locations.
+                    self.config.upstreamServiceID = nil
+                    try? self.configStore.save(self.config)
+                }
                 self.clients = cls
                 self.listeners = lst
                 self.oppoStatus = oppo
@@ -122,6 +129,12 @@ final class LocalHotspotStore: ObservableObject {
 
     func setHotspotEnabled(_ enable: Bool) {
         guard !isBusy, status.isHotspotRunning != enable else { return }
+        if let savedID = config.upstreamServiceID, !savedID.isEmpty {
+            let validUpstreams = inspector.listUpstreamCandidates(preferredModuleBSD: preferredModuleInterface)
+            if !validUpstreams.contains(where: { $0.serviceID == savedID && $0.isEligibleHotspotUpstream }) {
+                config.upstreamServiceID = nil
+            }
+        }
         do {
             try configStore.save(config)
         } catch {

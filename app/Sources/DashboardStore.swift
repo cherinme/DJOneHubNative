@@ -127,7 +127,15 @@ final class DashboardStore: ObservableObject {
         AudioBridge.shared.observe { [weak self] state in
             guard let self else { return }
             self.callAudio = state
-            self.audioRunning = state.isRunning && self.audioModuleRouteStarted && self.callStatus.isActive
+            let running = state.isRunning && self.audioModuleRouteStarted && self.callStatus.isActive
+            self.audioRunning = running
+            if running && CallRecorderStore.shared.autoRecordEnabled && !CallRecorderStore.shared.isRecording {
+                CallRecorderStore.shared.startRecording(
+                    number: self.callStatus.number,
+                    direction: self.callStatus.incoming == true ? "in" : "out",
+                    sessionID: self.callStatus.sessionID
+                )
+            }
         }
         backend.$state
             .receive(on: RunLoop.main)
@@ -730,6 +738,7 @@ final class DashboardStore: ObservableObject {
         audioRunning = callAudio.isRunning && audioModuleRouteStarted && status.isActive
         // 新来电（从非来电变为来电）：弹出自定义通知卡片并响铃
         if status.isIncoming && !previous.isIncoming {
+            CallRecorderStore.shared.stopPlayback()
             incomingAt = Date()
             IncomingCallCard.shared.show(store: self)
         }
@@ -739,10 +748,12 @@ final class DashboardStore: ObservableObject {
         // 只有蜂窝通话真正进入 active 后才建立模块 D4/UAC 路由，避免拨号音、
         // 未接通呼叫或来电铃声提前占用模块音频设备。
         if status.isActive && !previous.isActive {
+            CallRecorderStore.shared.stopPlayback()
             startAudio()
         }
         // 通话结束（非空闲 → 空闲）时清空来电信息
         if status.isIdle && (previous.isActive || previous.state == "unknown" || previous.isIncoming) {
+            CallRecorderStore.shared.stopRecording()
             stopAudio()
             incomingAt = nil
             IncomingCallCard.shared.hide()
@@ -956,6 +967,13 @@ final class DashboardStore: ObservableObject {
                 // 主机设备暂不可用时保留模块路由，重连由 AudioBridge 负责。
                 // 不能用 audioRunning 判断模块是否启动，否则轮询会重复切换模块路由。
                 AudioBridge.shared.start()
+                if CallRecorderStore.shared.autoRecordEnabled && !CallRecorderStore.shared.isRecording {
+                    CallRecorderStore.shared.startRecording(
+                        number: self.callStatus.number,
+                        direction: self.callStatus.incoming == true ? "in" : "out",
+                        sessionID: self.callStatus.sessionID
+                    )
+                }
             } catch is CancellationError {
                 // stopAudio 决定由普通停止接口还是 /hangup 负责模块侧清理，
                 // 避免两个清理请求与 ATH 竞争同一个 USB 过渡锁。
@@ -969,6 +987,7 @@ final class DashboardStore: ObservableObject {
 
     @discardableResult
     func stopAudio(stopModuleRoute: Bool = true) -> Task<Void, Never> {
+        CallRecorderStore.shared.stopRecording()
         let shouldStopModuleRoute = stopModuleRoute && (audioModuleRouteStarted || audioActivationTask != nil)
         audioActivationTask?.cancel()
         audioActivationTask = nil

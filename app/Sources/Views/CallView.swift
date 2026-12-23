@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 struct CallView: View {
     @EnvironmentObject private var store: DashboardStore
     @EnvironmentObject private var attentionStore: AttentionStore
+    @EnvironmentObject private var callRecorder: CallRecorderStore
     @StateObject private var ringtonePreview = RingtonePreview()
 
     @AppStorage("callModeDownloadSource") private var downloadSource = "relay"
@@ -19,6 +20,9 @@ struct CallView: View {
     @State private var hasPromptedForDownload = false
     @State private var showAllHistory = false
     @State private var showAllBackups = false
+    @State private var showAllRecordings = false
+    @State private var recordingToDelete: CallRecordingItem?
+    @State private var showDeleteRecordingConfirmation = false
     @State private var backupToRestore: CallModeUSBBackupSummary?
     @State private var showRestoreConfirmation = false
     @State private var backupToDelete: CallModeUSBBackupSummary?
@@ -74,11 +78,13 @@ struct CallView: View {
             store.loadCallHistory()
             store.pollCallModeStatus()
             store.loadCallModeBackups()
+            callRecorder.reloadRecordings()
             promptForDownloadIfNeeded(mode?.state)
         }
         .onDisappear {
             attentionStore.setViewingCalls(false)
             ringtonePreview.stop()
+            callRecorder.stopPlayback()
         }
         .onChange(of: mode?.state) { state in
             promptForDownloadIfNeeded(state)
@@ -142,6 +148,25 @@ struct CallView: View {
         } message: {
             Text(deleteConfirmationMessage)
         }
+        .confirmationDialog(
+            "删除这段通话录音？",
+            isPresented: $showDeleteRecordingConfirmation,
+            titleVisibility: .visible
+        ) {
+            if let recording = recordingToDelete {
+                Button("删除录音文件", role: .destructive) {
+                    callRecorder.deleteRecording(recording)
+                    recordingToDelete = nil
+                }
+            }
+            Button("取消", role: .cancel) {
+                recordingToDelete = nil
+            }
+        } message: {
+            if let recording = recordingToDelete {
+                Text("将永久删除本地录音文件「\(recording.fileName)」。")
+            }
+        }
         .sheet(isPresented: $showAllHistory) {
             CallHistoryView()
         }
@@ -182,6 +207,7 @@ struct CallView: View {
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 14) {
                     callWorkspace
+                    recordingOptionCard
                     ringtoneOptionCard
                 }
                 .frame(minWidth: 540, maxWidth: .infinity, alignment: .topLeading)
@@ -198,6 +224,7 @@ struct CallView: View {
                     compactOperationalInspector
                 }
                 callWorkspace
+                recordingOptionCard
                 ringtoneOptionCard
                 if !preparationLeads {
                     compactOperationalInspector
@@ -522,9 +549,22 @@ struct CallView: View {
             }
 
             if store.callStatus.isActive {
-                Label(audioStatusText, systemImage: audioStatusIcon)
-                    .font(.callout)
-                    .foregroundStyle(store.audioRunning ? Color.green : Color.secondary)
+                HStack(spacing: 10) {
+                    Label(audioStatusText, systemImage: audioStatusIcon)
+                        .font(.callout)
+                        .foregroundStyle(store.audioRunning ? Color.green : Color.secondary)
+
+                    if callRecorder.isRecording {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 7, height: 7)
+                            Text("录音中 \(CallRecordingItem.formatDuration(callRecorder.elapsedSeconds))")
+                                .font(.callout.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
             }
 
             HStack(spacing: 12) {
@@ -550,6 +590,31 @@ struct CallView: View {
                     .help(callReady ? "接听来电" : "请先完成通话模式准备")
                 }
 
+                if store.callStatus.isActive {
+                    Button {
+                        if callRecorder.isRecording {
+                            callRecorder.stopRecording()
+                        } else {
+                            callRecorder.startRecording(
+                                number: store.callStatus.number,
+                                direction: store.callStatus.incoming == true ? "in" : "out",
+                                sessionID: store.callStatus.sessionID
+                            )
+                        }
+                    } label: {
+                        Label(
+                            callRecorder.isRecording ? "停止录音" : "录音",
+                            systemImage: callRecorder.isRecording ? "stop.circle.fill" : "record.circle"
+                        )
+                        .frame(minWidth: 88)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(callRecorder.isRecording ? .red : .secondary)
+                    .controlSize(.large)
+                    .disabled(store.callHangupInFlight)
+                    .help(callRecorder.isRecording ? "停止并保存当前双向通话录音" : "开始录制双方通话音频（M4A）")
+                }
+
                 Button(role: .destructive) {
                     store.hangup()
                 } label: {
@@ -559,6 +624,12 @@ struct CallView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(store.callHangupInFlight)
+            }
+
+            if let recordErr = callRecorder.lastError, !recordErr.isEmpty {
+                Text(recordErr)
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
 
             if store.callStatus.isActive {
@@ -756,6 +827,165 @@ struct CallView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+    }
+
+    private var recordingOptionCard: some View {
+        let visibleRecordings = showAllRecordings
+            ? callRecorder.recordings
+            : Array(callRecorder.recordings.prefix(5))
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("通话录音")
+                    .font(.callout.bold())
+                if !callRecorder.recordings.isEmpty {
+                    Text("\(callRecorder.recordings.count) 段")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 10)
+                Toggle("自动录音", isOn: $callRecorder.autoRecordEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("通话接通后自动开始录制双方语音，挂断后自动保存")
+                Button {
+                    callRecorder.openRecordingsFolder()
+                } label: {
+                    Image(systemName: "folder")
+                }
+                .controlSize(.small)
+                .help("在访达中打开通话录音目录")
+                .accessibilityLabel("打开通话录音目录")
+            }
+
+            Text("录制双方通话语音（对方 + 本机麦克风），以 M4A 格式保存在本机。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let recordErr = callRecorder.lastError, !recordErr.isEmpty, store.callStatus.isIdle {
+                Text(recordErr)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if callRecorder.recordings.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(.tertiary)
+                    Text("暂无录音。通话中点击「录音」或开启上方「自动录音」即可保存。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            } else {
+                Divider()
+                VStack(spacing: 0) {
+                    ForEach(visibleRecordings) { item in
+                        recordingRow(item)
+                        if item.id != visibleRecordings.last?.id {
+                            Divider()
+                        }
+                    }
+                }
+                if callRecorder.recordings.count > 5 {
+                    Button(showAllRecordings ? "收起" : "展开全部 \(callRecorder.recordings.count) 段录音") {
+                        showAllRecordings.toggle()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+    }
+
+    private func recordingRow(_ item: CallRecordingItem) -> some View {
+        let isCurrent = callRecorder.playingRecordingID == item.id
+        let isPlayingThis = isCurrent && callRecorder.isPlaying
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button {
+                    callRecorder.togglePlayback(item)
+                } label: {
+                    Image(systemName: isPlayingThis ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                }
+                .buttonStyle(.plain)
+                .help(isPlayingThis ? "暂停播放" : "播放录音")
+                .accessibilityLabel(isPlayingThis ? "暂停 \(item.displayNumber) 录音" : "播放 \(item.displayNumber) 录音")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Image(systemName: item.isIncoming ? "phone.arrow.down.left" : "phone.arrow.up.right")
+                            .font(.caption2)
+                            .foregroundStyle(item.isIncoming ? Color.green : Color.orange)
+                        Text(item.displayNumber)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    Text("\(item.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(item.formattedDuration) · \(item.formattedFileSize)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    callRecorder.revealInFinder(item)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("在访达中显示录音文件")
+
+                Button {
+                    recordingToDelete = item
+                    showDeleteRecordingConfirmation = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("删除录音")
+            }
+
+            if isCurrent {
+                HStack(spacing: 8) {
+                    Text(CallRecordingItem.formatDuration(callRecorder.playbackCurrentTime))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { callRecorder.playbackCurrentTime },
+                            set: { callRecorder.seekPlayback(to: $0) }
+                        ),
+                        in: 0...max(0.1, callRecorder.playbackDuration)
+                    )
+                    .controlSize(.small)
+                    Text(CallRecordingItem.formatDuration(callRecorder.playbackDuration))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.leading, 30)
+            }
+        }
+        .padding(.vertical, 8)
     }
 
     private var ringtoneOptionCard: some View {

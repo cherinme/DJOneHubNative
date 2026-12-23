@@ -136,8 +136,21 @@ final class HotspotNetworkInspector: @unchecked Sendable {
 
     func listUpstreamCandidates(preferredModuleBSD: String? = nil) -> [HotspotUpstreamService] {
         let ipv4Map = interfaceIPv4Map()
-        guard let prefs = SCPreferencesCreate(nil, "DJOneHubHotspot" as CFString, nil),
-              let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] else {
+        guard let prefs = SCPreferencesCreate(nil, "DJOneHubHotspot" as CFString, nil) else {
+            return []
+        }
+        // Only enumerate services in the active Network Set (CurrentSet).
+        // SCNetworkServiceCopyAll includes orphaned services from other Locations,
+        // which causes configd NetworkSharing to reject PrimaryService with
+        // "no interface for external service id".
+        let services: [SCNetworkService]
+        if let currentSet = SCNetworkSetCopyCurrent(prefs),
+           let activeServices = SCNetworkSetCopyServices(currentSet) as? [SCNetworkService],
+           !activeServices.isEmpty {
+            services = activeServices
+        } else if let allServices = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] {
+            services = allServices
+        } else {
             return []
         }
 
@@ -766,10 +779,18 @@ final class HotspotManager: @unchecked Sendable {
             if !setWiFiPower(on: true) {
                 return .failed("无法开启 Wi-Fi 网卡电源，请检查系统 Wi-Fi 硬件状态。")
             }
-            Thread.sleep(forTimeInterval: 0.4)
+            Thread.sleep(forTimeInterval: 0.35)
+
+            // Disassociate from any client Wi-Fi network so en0/ap1 can enter HostAP mode cleanly.
+            let wifiBSD = inspector.wifiInterfaceName()
+            if let wifiIface = CWWiFiClient.shared().interface(withName: wifiBSD) ?? CWWiFiClient.shared().interface(),
+               wifiIface.interfaceMode() == .station {
+                wifiIface.disassociate()
+                Thread.sleep(forTimeInterval: 0.25)
+            }
 
             _ = writeAirPortInternetSharingPrefs(config: effectiveConfig)
-            _ = CWKeychainSetWiFiPassword(.system, Data(effectiveConfig.ssid.utf8), effectiveConfig.password)
+            seedHostAPKeychainIfMissing(wifiBSD: wifiBSD, password: effectiveConfig.password)
 
             let prevNAT = inspector.readNATSnapshot()
             if prevNAT.enabled && inspector.findActiveHotspotBridge() == nil {
@@ -814,7 +835,7 @@ final class HotspotManager: @unchecked Sendable {
             arguments: [
                 "show", "--last", "20s", "--style", "compact",
                 "--predicate",
-                "subsystem == 'com.apple.sc.networking.internetsharing.preference' OR process == 'InternetSharing' OR (process == 'airportd' AND (eventMessage CONTAINS[c] 'HOSTAP' OR eventMessage CONTAINS[c] 'SWAP' OR eventMessage CONTAINS[c] 'security type' OR eventMessage CONTAINS[c] 'Keychain'))"
+                "subsystem == 'com.apple.NetworkSharing' OR process == 'InternetSharing' OR (process == 'airportd' AND (eventMessage CONTAINS[c] 'HOSTAP' OR eventMessage CONTAINS[c] 'SWAP' OR eventMessage CONTAINS[c] 'security type' OR eventMessage CONTAINS[c] 'Keychain'))"
             ],
             timeoutSeconds: 5
         )
@@ -824,6 +845,10 @@ final class HotspotManager: @unchecked Sendable {
             .filter { !$0.isEmpty && !$0.hasPrefix("Timestamp") && !$0.hasPrefix("Filtering the log") }
         let logTail = lines.suffix(6).joined(separator: "\n")
         let lower = logTail.lowercased()
+
+        if lower.contains("no interface for external service id") {
+            return .failed("所选上游网卡不在当前系统网络位置中（\(upstream?.name ?? "未知")），请刷新上游网卡列表后重试。")
+        }
 
         if lower.contains("cwkeychainfindhostapmodepassword")
             || lower.contains("keychain")
@@ -905,6 +930,31 @@ final class HotspotManager: @unchecked Sendable {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension?InternetSharing") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    private func seedHostAPKeychainIfMissing(wifiBSD: String, password: String) {
+        let swapService = "com.apple.network.wlan.swap.ssid.\(wifiBSD)"
+        let exists = HotspotShellHelper.run(
+            "/usr/bin/security",
+            arguments: ["find-generic-password", "-s", swapService, "/Library/Keychains/System.keychain"],
+            timeoutSeconds: 5
+        ).exitCode == 0
+        guard !exists else { return }
+        _ = HotspotShellHelper.run(
+            "/usr/bin/security",
+            arguments: [
+                "add-generic-password",
+                "-a", "AirPort",
+                "-s", swapService,
+                "-l", wifiBSD,
+                "-D", "Internet-sharing password",
+                "-w", password,
+                "-T", "/usr/libexec/airportd",
+                "-T", "/usr/libexec/InternetSharing",
+                "/Library/Keychains/System.keychain",
+            ],
+            timeoutSeconds: 5
+        )
     }
 
     private func writeNATPrefs(config: LocalHotspotConfig, upstream: HotspotUpstreamService?, enable: Bool) -> String? {

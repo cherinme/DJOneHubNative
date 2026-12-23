@@ -45,6 +45,7 @@
 		F101A0010000000000000003 /* LocalHotspotServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000003 /* LocalHotspotServices.swift */; };
 		F101A0010000000000000004 /* LocalHotspotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000004 /* LocalHotspotStore.swift */; };
 		F101A0010000000000000005 /* LocalHotspotView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000005 /* LocalHotspotView.swift */; };
+		F101A0010000000000000006 /* CallRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F102A0010000000000000006 /* CallRecorder.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -86,6 +87,7 @@
 		F102A0010000000000000003 /* LocalHotspotServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotServices.swift; sourceTree = "<group>"; };
 		F102A0010000000000000004 /* LocalHotspotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotStore.swift; sourceTree = "<group>"; };
 		F102A0010000000000000005 /* LocalHotspotView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHotspotView.swift; sourceTree = "<group>"; };
+		F102A0010000000000000006 /* CallRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallRecorder.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -125,6 +127,7 @@
 				C06A5E003D640BB7E8549F26 /* AudioBridge.swift */,
 				C0C9E1750A28B9B4C02C072B /* AutoLaunch.swift */,
 				C425E69F6A5C567C97D76733 /* BackendProcess.swift */,
+				F102A0010000000000000006 /* CallRecorder.swift */,
 				BA57E602C5FB2F698C97DE0B /* CLIIntegrationManager.swift */,
 				5E66119EDEC7816A5F417986 /* DashboardStore.swift */,
 				52CB97D70CF5A0A3680E4366 /* DJOneHubNativeApp.swift */,
@@ -334,6 +337,7 @@
 				F101A0010000000000000003 /* LocalHotspotServices.swift in Sources */,
 				F101A0010000000000000004 /* LocalHotspotStore.swift in Sources */,
 				F101A0010000000000000005 /* LocalHotspotView.swift in Sources */,
+				F101A0010000000000000006 /* CallRecorder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

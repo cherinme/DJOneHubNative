@@ -91,6 +91,7 @@ private final class AppDependencies: ObservableObject {
     let updateChecker: UpdateChecker
     let cliIntegration: CLIIntegrationManager
     let hotspotStore: LocalHotspotStore
+    let callRecorder: CallRecorderStore
 
     init() {
         let backend = BackendProcess.shared
@@ -101,6 +102,7 @@ private final class AppDependencies: ObservableObject {
         updateChecker = .shared
         cliIntegration = CLIIntegrationManager()
         hotspotStore = LocalHotspotStore()
+        callRecorder = .shared
     }
 }
 
@@ -175,6 +177,7 @@ private struct MainAppContent: View {
             .environmentObject(dependencies.updateChecker)
             .environmentObject(dependencies.cliIntegration)
             .environmentObject(dependencies.hotspotStore)
+            .environmentObject(dependencies.callRecorder)
             .frame(minWidth: 760, minHeight: 480)
             .onAppear {
                 appDelegate.bindDashboardStore(dependencies.store)
@@ -594,6 +597,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        CallRecorderStore.shared.stopRecordingSynchronously()
         hotspotStore?.stopBackgroundServices()
         BackendProcess.shared.stop()
     }
@@ -1029,29 +1033,106 @@ private struct MenuBarDashboardPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Button {
-                MainWindowRequestCenter.shared.requestOpen(destination: .hotspot)
-                showMainWindow()
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("本地热点")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Button {
+                        MainWindowRequestCenter.shared.requestOpen(destination: .hotspot)
+                        showMainWindow()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text("本地热点")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Circle()
+                                    .fill(hotspotStore.status.isHotspotRunning ? Color.green : Color.secondary.opacity(0.45))
+                                    .frame(width: 6, height: 6)
+                            }
+                            Text(menuBarHotspotSubtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击打开「本地热点」详细配置与 O+互联 互通面板")
 
-                    Spacer(minLength: 6)
-
-                    Text(hotspotStore.menuBarStatusText)
-                        .font(.caption)
-                        .foregroundStyle(hotspotStore.status.isHotspotRunning ? Color.green : Color.secondary)
-                        .lineLimit(1)
+                    if hotspotStore.isBusy {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("切换中")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .fixedSize()
+                    } else if hotspotStore.status.isHotspotRunning {
+                        Button {
+                            hotspotStore.setHotspotEnabled(false)
+                        } label: {
+                            Label("关闭热点", systemImage: "wifi.slash")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("直接关闭本地热点")
+                    } else {
+                        Button {
+                            if let modIf = store.traffic?.interface, !modIf.isEmpty {
+                                hotspotStore.preferredModuleInterface = modIf
+                            }
+                            hotspotStore.setHotspotEnabled(true)
+                        } label: {
+                            Label("开启热点", systemImage: "personalhotspot")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("直接开启低功耗本地 Wi-Fi 热点（支持 O+互联）")
+                    }
                 }
-                .contentShape(Rectangle())
+
+                if let banner = hotspotStore.bannerMessage, !banner.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(banner)
+                            .font(.caption2)
+                            .foregroundStyle(hotspotStore.needsSystemWiFiSetup ? Color.orange : Color.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if hotspotStore.needsSystemWiFiSetup {
+                            Button("系统设置") {
+                                HotspotManager.openSystemSharingSettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                            .fixedSize()
+                        }
+                    }
+                }
             }
-            .buttonStyle(.plain)
-            .help("点击打开「本地热点」管理与 O+互联互通面板")
         }
         .padding(.vertical, 9)
         .help(routingStore.errorMessage ?? routingDetailText ?? routingStatusText)
+    }
+
+    private var menuBarHotspotSubtitle: String {
+        if hotspotStore.isBusy {
+            return hotspotStore.status.isHotspotRunning ? "正在关闭热点…" : "正在启动热点…"
+        }
+        if hotspotStore.status.isHotspotRunning {
+            let ssid = hotspotStore.status.activeSSID ?? hotspotStore.config.ssid
+            if hotspotStore.clients.isEmpty {
+                return "\(ssid) · 等待设备连接"
+            }
+            return "\(ssid) · \(hotspotStore.clients.count) 台已连接"
+        }
+        return "已关闭 · 点击打开详情"
     }
 
     private func attentionCounter(

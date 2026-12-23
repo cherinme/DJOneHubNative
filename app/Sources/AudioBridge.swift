@@ -449,7 +449,8 @@ final class AudioBridge: @unchecked Sendable {
 
         let pipeline = AudioPipeline(moduleInput: moduleInputFormat, moduleOutput: moduleOutputFormat,
                                      voice: DeviceFormat(sampleRate: voiceFormat.sampleRate, channels: 1,
-                                                         bits: 32, isFloat: true, isNonInterleaved: true))
+                                                         bits: 32, isFloat: true, isNonInterleaved: true),
+                                     recordingSink: CallRecordingSink.shared)
         let source = AVAudioSourceNode(format: voiceFormat) { isSilence, _, _, output in
             isSilence.pointee = ObjCBool(!pipeline.renderDownstream(output))
             return noErr
@@ -583,16 +584,19 @@ private final class AudioPipeline {
     private let moduleInput: DeviceFormat
     private let moduleOutput: DeviceFormat
     private let voice: DeviceFormat
+    private let recordingSink: CallRecordingSink?
     private let downResampler: FloatResampler
     private let upResampler: FloatResampler
     private var downSamples: [Float32] = []
     private var upSamples: [Float32] = []
     private let lock = NSLock()
 
-    init(moduleInput: DeviceFormat, moduleOutput: DeviceFormat, voice: DeviceFormat) {
+    init(moduleInput: DeviceFormat, moduleOutput: DeviceFormat, voice: DeviceFormat,
+         recordingSink: CallRecordingSink? = nil) {
         self.moduleInput = moduleInput
         self.moduleOutput = moduleOutput
         self.voice = voice
+        self.recordingSink = recordingSink
         downResampler = FloatResampler(inRate: moduleInput.sampleRate, outRate: voice.sampleRate)
         upResampler = FloatResampler(inRate: voice.sampleRate, outRate: moduleOutput.sampleRate)
     }
@@ -603,7 +607,9 @@ private final class AudioPipeline {
         guard lock.try() else { return }
         defer { lock.unlock() }
         if capture, let input {
-            downSamples.append(contentsOf: downResampler.process(readSamples(input, format: moduleInput)))
+            let resampled = downResampler.process(readSamples(input, format: moduleInput))
+            recordingSink?.appendRemoteSamples(resampled)
+            downSamples.append(contentsOf: resampled)
             capSamples(&downSamples, sampleRate: voice.sampleRate)
         }
         if playback, let output { writeSamples(&upSamples, format: moduleOutput, into: output) }
@@ -612,7 +618,9 @@ private final class AudioPipeline {
     func captureMicrophone(_ input: UnsafePointer<AudioBufferList>) {
         guard lock.try() else { return }
         defer { lock.unlock() }
-        upSamples.append(contentsOf: upResampler.process(readSamples(input, format: voice)))
+        let local = readSamples(input, format: voice)
+        recordingSink?.appendLocalSamples(local)
+        upSamples.append(contentsOf: upResampler.process(local))
         capSamples(&upSamples, sampleRate: moduleOutput.sampleRate)
     }
 

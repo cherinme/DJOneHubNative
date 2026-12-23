@@ -4,6 +4,7 @@ import SwiftUI
 struct CallHistoryView: View {
     @EnvironmentObject private var store: DashboardStore
     @EnvironmentObject private var attentionStore: AttentionStore
+    @EnvironmentObject private var callRecorder: CallRecorderStore
     @Environment(\.dismiss) private var dismiss
 
     /// 待确认删除的单条记录
@@ -42,9 +43,22 @@ struct CallHistoryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(store.callHistory) { record in
-                    CallHistoryRow(record: record) {
-                        pendingDelete = record
-                    }
+                    let matchedRecording = callRecorder.recording(matching: record)
+                    CallHistoryRow(
+                        record: record,
+                        recording: matchedRecording,
+                        isPlayingRecording: matchedRecording != nil
+                            && callRecorder.playingRecordingID == matchedRecording?.id
+                            && callRecorder.isPlaying,
+                        onToggleRecording: {
+                            if let matchedRecording {
+                                callRecorder.togglePlayback(matchedRecording)
+                            }
+                        },
+                        onDelete: {
+                            pendingDelete = record
+                        }
+                    )
                 }
                 .listStyle(.inset)
             }
@@ -75,9 +89,11 @@ struct CallHistoryView: View {
         .onAppear {
             attentionStore.setViewingCalls(true)
             store.loadCallHistory()
+            callRecorder.reloadRecordings()
         }
         .onDisappear {
             attentionStore.setViewingCalls(false)
+            callRecorder.stopPlayback()
         }
     }
 }
@@ -85,6 +101,9 @@ struct CallHistoryView: View {
 /// 单条通话记录
 struct CallHistoryRow: View {
     let record: CallRecord
+    var recording: CallRecordingItem? = nil
+    var isPlayingRecording: Bool = false
+    var onToggleRecording: (() -> Void)? = nil
     var onDelete: () -> Void
 
     var body: some View {
@@ -103,6 +122,17 @@ struct CallHistoryRow: View {
             }
 
             Spacer()
+
+            if recording != nil, let onToggleRecording {
+                Button {
+                    onToggleRecording()
+                } label: {
+                    Image(systemName: isPlayingRecording ? "pause.circle.fill" : "waveform.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help(isPlayingRecording ? "暂停通话录音" : "播放本次通话录音")
+            }
 
             if record.isIncoming {
                 Text(record.isMissed ? "未接" : "已接")
