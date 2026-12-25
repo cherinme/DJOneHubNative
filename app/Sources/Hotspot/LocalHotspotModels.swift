@@ -62,6 +62,73 @@ struct HotspotMulticastRule: Codable, Equatable, Identifiable, Sendable {
     ]
 }
 
+enum HotspotProxyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case disabled = "disabled"
+    case transparentTUN = "transparent-tun"
+    case portBridge = "port-bridge"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .disabled: return "关闭（直连）"
+        case .transparentTUN: return "TUN 透明代理"
+        case .portBridge: return "代理端口桥接"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .disabled: return "直连"
+        case .transparentTUN: return "TUN 代理"
+        case .portBridge: return "端口代理"
+        }
+    }
+}
+
+struct HotspotProxyTUNInterface: Equatable, Identifiable, Sendable {
+    var id: String { name }
+    let name: String
+    let ip: String
+    let isDefaultRoute: Bool
+    let isFakeIPRange: Bool
+    let isDNSInterface: Bool
+
+    var isLikelyProxyTUN: Bool {
+        isFakeIPRange || isDefaultRoute || isDNSInterface
+    }
+
+    var displayLabel: String {
+        var tags: [String] = []
+        if isFakeIPRange { tags.append("代理 TUN") }
+        if isDefaultRoute { tags.append("默认出口") }
+        if isDNSInterface { tags.append("DNS") }
+        if ip.hasPrefix("100.") { tags.append("VPN/组网") }
+        let suffix = tags.isEmpty ? "" : " · \(tags.joined(separator: "/"))"
+        return "\(name) (\(ip))\(suffix)"
+    }
+}
+
+struct HotspotProxyCandidate: Equatable, Identifiable, Sendable {
+    var id: String { "\(kind)-\(host):\(port)" }
+    let kind: String // "HTTP", "HTTPS", "SOCKS5", "Mixed"
+    let host: String
+    let port: UInt16
+    let processName: String
+    let fromSystemProxy: Bool
+
+    var displayLabel: String {
+        let src = fromSystemProxy ? "系统代理" : processName
+        return "\(kind) :\(port) (\(src))"
+    }
+}
+
+enum HotspotPasswordSyncState: Equatable, Sendable {
+    case synced
+    case outOfSync(systemModDate: String?)
+    case systemNotConfigured
+}
+
 struct LocalHotspotConfig: Codable, Equatable, Sendable {
     var ssid: String
     var password: String
@@ -74,6 +141,12 @@ struct LocalHotspotConfig: Codable, Equatable, Sendable {
     var enableMulticastRelay: Bool
     var multicastRules: [HotspotMulticastRule]
     var exposedPorts: [HotspotExposedPort]
+    var proxyMode: HotspotProxyMode
+    var proxyTUNInterface: String?
+    var proxyBridgeTargetPort: UInt16
+    var proxyBridgeListenPort: UInt16
+    var lastSyncedKeychainModDate: String?
+    var passwordModifiedLocally: Bool
 
     var effectiveChannel: Int {
         if let ch = channelOverride, ch > 0 { return ch }
@@ -96,7 +169,13 @@ struct LocalHotspotConfig: Codable, Equatable, Sendable {
         powerOffWiFiOnStop: Bool = true,
         enableMulticastRelay: Bool = true,
         multicastRules: [HotspotMulticastRule] = HotspotMulticastRule.defaultRules,
-        exposedPorts: [HotspotExposedPort] = []
+        exposedPorts: [HotspotExposedPort] = [],
+        proxyMode: HotspotProxyMode = .disabled,
+        proxyTUNInterface: String? = nil,
+        proxyBridgeTargetPort: UInt16 = 7890,
+        proxyBridgeListenPort: UInt16 = 7890,
+        lastSyncedKeychainModDate: String? = nil,
+        passwordModifiedLocally: Bool = false
     ) {
         self.ssid = ssid
         self.password = password
@@ -109,6 +188,41 @@ struct LocalHotspotConfig: Codable, Equatable, Sendable {
         self.enableMulticastRelay = enableMulticastRelay
         self.multicastRules = multicastRules
         self.exposedPorts = exposedPorts
+        self.proxyMode = proxyMode
+        self.proxyTUNInterface = proxyTUNInterface
+        self.proxyBridgeTargetPort = proxyBridgeTargetPort
+        self.proxyBridgeListenPort = proxyBridgeListenPort
+        self.lastSyncedKeychainModDate = lastSyncedKeychainModDate
+        self.passwordModifiedLocally = passwordModifiedLocally
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ssid, password, powerProfile, channelOverride, upstreamServiceID
+        case subnetBase, idleShutdownMinutes, powerOffWiFiOnStop
+        case enableMulticastRelay, multicastRules, exposedPorts
+        case proxyMode, proxyTUNInterface, proxyBridgeTargetPort, proxyBridgeListenPort
+        case lastSyncedKeychainModDate, passwordModifiedLocally
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ssid = try c.decodeIfPresent(String.self, forKey: .ssid) ?? "DJOneHub-Hotspot"
+        password = try c.decodeIfPresent(String.self, forKey: .password) ?? LocalHotspotConfig.generateRandomPassword()
+        powerProfile = try c.decodeIfPresent(HotspotPowerProfile.self, forKey: .powerProfile) ?? .lowPower
+        channelOverride = try c.decodeIfPresent(Int.self, forKey: .channelOverride)
+        upstreamServiceID = try c.decodeIfPresent(String.self, forKey: .upstreamServiceID)
+        subnetBase = try c.decodeIfPresent(String.self, forKey: .subnetBase) ?? "192.168.137"
+        idleShutdownMinutes = try c.decodeIfPresent(Int.self, forKey: .idleShutdownMinutes) ?? 15
+        powerOffWiFiOnStop = try c.decodeIfPresent(Bool.self, forKey: .powerOffWiFiOnStop) ?? true
+        enableMulticastRelay = try c.decodeIfPresent(Bool.self, forKey: .enableMulticastRelay) ?? true
+        multicastRules = try c.decodeIfPresent([HotspotMulticastRule].self, forKey: .multicastRules) ?? HotspotMulticastRule.defaultRules
+        exposedPorts = try c.decodeIfPresent([HotspotExposedPort].self, forKey: .exposedPorts) ?? []
+        proxyMode = try c.decodeIfPresent(HotspotProxyMode.self, forKey: .proxyMode) ?? .disabled
+        proxyTUNInterface = try c.decodeIfPresent(String.self, forKey: .proxyTUNInterface)
+        proxyBridgeTargetPort = try c.decodeIfPresent(UInt16.self, forKey: .proxyBridgeTargetPort) ?? 7890
+        proxyBridgeListenPort = try c.decodeIfPresent(UInt16.self, forKey: .proxyBridgeListenPort) ?? 7890
+        lastSyncedKeychainModDate = try c.decodeIfPresent(String.self, forKey: .lastSyncedKeychainModDate)
+        passwordModifiedLocally = try c.decodeIfPresent(Bool.self, forKey: .passwordModifiedLocally) ?? false
     }
 
     static func generateRandomPassword(length: Int = 12) -> String {
@@ -343,8 +457,18 @@ struct HotspotDiagnosticReport: Equatable, Sendable {
 }
 
 enum HotspotActionResult: Equatable, Sendable {
-    case started(bridgeInterface: String, bridgeIP: String, channel: Int?, band: String)
+    case started(
+        bridgeInterface: String,
+        bridgeIP: String,
+        channel: Int?,
+        band: String,
+        syncedPassword: String? = nil,
+        syncedModDate: String? = nil,
+        appliedProxyTUN: String? = nil
+    )
     case stopped(wifiPoweredOff: Bool)
+    case passwordSynced(password: String?, modDate: String?, restartedHotspot: Bool)
+    case proxyApplied(tunInterface: String?)
     case needsInitialWiFiOptionsSetup(reason: String)
     case requiresAdministrator(commandHint: String)
     case failed(String)

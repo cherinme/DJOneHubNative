@@ -1127,10 +1127,16 @@ private struct MenuBarDashboardPanel: View {
         }
         if hotspotStore.status.isHotspotRunning {
             let ssid = hotspotStore.status.activeSSID ?? hotspotStore.config.ssid
-            if hotspotStore.clients.isEmpty {
-                return "\(ssid) · 等待设备连接"
+            let proxyTag: String
+            switch hotspotStore.config.proxyMode {
+            case .disabled: proxyTag = ""
+            case .transparentTUN: proxyTag = hotspotStore.appliedProxyTUN != nil ? " · 代理已开" : ""
+            case .portBridge: proxyTag = " · 端口代理"
             }
-            return "\(ssid) · \(hotspotStore.clients.count) 台已连接"
+            if hotspotStore.clients.isEmpty {
+                return "\(ssid)\(proxyTag) · 等待设备连接"
+            }
+            return "\(ssid)\(proxyTag) · \(hotspotStore.clients.count) 台已连接"
         }
         return "已关闭 · 点击打开详情"
     }

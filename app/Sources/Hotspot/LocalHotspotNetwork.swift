@@ -452,6 +452,177 @@ final class HotspotNetworkInspector: @unchecked Sendable {
         )
     }
 
+    // MARK: - HostAP Keychain Metadata & Password Sync Detection
+
+    func readHostAPKeychainModDate(wifiBSD: String? = nil) -> String? {
+        let bsd = wifiBSD ?? wifiInterfaceName()
+        let swapService = "com.apple.network.wlan.swap.ssid.\(bsd)"
+        let res = HotspotShellHelper.run(
+            "/usr/bin/security",
+            arguments: ["find-generic-password", "-s", swapService, "/Library/Keychains/System.keychain"],
+            timeoutSeconds: 5
+        )
+        guard res.exitCode == 0 else { return nil }
+        return Self.parseKeychainModDate(res.stdout)
+    }
+
+    static func parseKeychainModDate(_ securityOutput: String) -> String? {
+        for attr in ["mdat", "cdat"] {
+            let pattern = "\"\(attr)\"<timedate>=.*?\"([0-9]{14}Z)"
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(
+                in: securityOutput,
+                range: NSRange(securityOutput.startIndex..., in: securityOutput)
+               ),
+               let range = Range(match.range(at: 1), in: securityOutput) {
+                return String(securityOutput[range])
+            }
+        }
+        return nil
+    }
+
+    func detectPasswordSyncState(config: LocalHotspotConfig) -> HotspotPasswordSyncState {
+        guard let modDate = readHostAPKeychainModDate() else {
+            return .systemNotConfigured
+        }
+        if config.passwordModifiedLocally {
+            return .outOfSync(systemModDate: modDate)
+        }
+        let apSnap = readAirPortInternetSharingSnapshot()
+        if let apSSID = apSnap.ssid, !apSSID.isEmpty, apSSID != config.ssid {
+            return .outOfSync(systemModDate: modDate)
+        }
+        if let lastSynced = config.lastSyncedKeychainModDate, lastSynced == modDate {
+            return .synced
+        }
+        return .outOfSync(systemModDate: modDate)
+    }
+
+    // MARK: - Active Proxy TUN & Local Proxy Port Detection
+
+    func listProxyTUNCandidates() -> [HotspotProxyTUNInterface] {
+        let ipv4Map = interfaceIPv4Map()
+        let utuns = ipv4Map.values.filter { $0.name.hasPrefix("utun") && $0.isUp && $0.isRunning }
+        guard !utuns.isEmpty else { return [] }
+
+        let routeOut = HotspotShellHelper.run("/usr/sbin/netstat", arguments: ["-rn", "-f", "inet"]).stdout
+        var defaultRouteIfs = Set<String>()
+        var fakeIPRouteIfs = Set<String>()
+        for line in routeOut.components(separatedBy: .newlines) {
+            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard cols.count >= 4 else { continue }
+            let dest = cols[0]
+            let flags = cols[2]
+            let netif = cols[3]
+            guard netif.hasPrefix("utun") else { continue }
+            if (dest == "default" && !flags.contains("I")) || dest == "0/1" || dest == "128.0/1" {
+                defaultRouteIfs.insert(netif)
+            }
+            if dest.hasPrefix("198.18") || dest.hasPrefix("198.19") {
+                fakeIPRouteIfs.insert(netif)
+            }
+        }
+
+        let dnsOut = HotspotShellHelper.run("/usr/sbin/scutil", arguments: ["--dns"]).stdout
+        var dnsIfs = Set<String>()
+        if let regex = try? NSRegularExpression(pattern: #"\((utun\d+)\)"#) {
+            for match in regex.matches(in: dnsOut, range: NSRange(dnsOut.startIndex..., in: dnsOut)) {
+                if let r = Range(match.range(at: 1), in: dnsOut) {
+                    dnsIfs.insert(String(dnsOut[r]))
+                }
+            }
+        }
+
+        let candidates = utuns.map { info -> HotspotProxyTUNInterface in
+            let isFakeIP = info.ip.hasPrefix("198.18.") || info.ip.hasPrefix("198.19.") || fakeIPRouteIfs.contains(info.name)
+            return HotspotProxyTUNInterface(
+                name: info.name,
+                ip: info.ip,
+                isDefaultRoute: defaultRouteIfs.contains(info.name),
+                isFakeIPRange: isFakeIP,
+                isDNSInterface: dnsIfs.contains(info.name)
+            )
+        }
+
+        return candidates.sorted { a, b in
+            if a.isFakeIPRange != b.isFakeIPRange { return a.isFakeIPRange }
+            if a.isDefaultRoute != b.isDefaultRoute { return a.isDefaultRoute }
+            if a.isDNSInterface != b.isDNSInterface { return a.isDNSInterface }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    func preferredProxyTUN(configuredName: String?) -> HotspotProxyTUNInterface? {
+        let all = listProxyTUNCandidates()
+        if let configured = configuredName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty,
+           let match = all.first(where: { $0.name == configured }) {
+            return match
+        }
+        return all.first(where: { $0.isLikelyProxyTUN }) ?? all.first
+    }
+
+    func detectLocalProxies(listeners: [HotspotLocalListener]? = nil) -> [HotspotProxyCandidate] {
+        var results: [HotspotProxyCandidate] = []
+        var seenPorts = Set<UInt16>()
+
+        if let proxies = SCDynamicStoreCopyProxies(nil) as? [String: Any] {
+            let entries: [(String, String, String, String)] = [
+                ("HTTP", "HTTPEnable", "HTTPProxy", "HTTPPort"),
+                ("HTTPS", "HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+                ("SOCKS5", "SOCKSEnable", "SOCKSProxy", "SOCKSPort"),
+            ]
+            for (kind, enableKey, hostKey, portKey) in entries {
+                let enabled = (proxies[enableKey] as? NSNumber)?.boolValue ?? false
+                guard enabled,
+                      let host = proxies[hostKey] as? String, !host.isEmpty,
+                      let portNum = (proxies[portKey] as? NSNumber)?.intValue,
+                      portNum > 0, portNum <= 65535 else { continue }
+                let port = UInt16(portNum)
+                if seenPorts.insert(port).inserted {
+                    results.append(HotspotProxyCandidate(
+                        kind: kind,
+                        host: host,
+                        port: port,
+                        processName: "系统代理",
+                        fromSystemProxy: true
+                    ))
+                }
+            }
+        }
+
+        let knownProcesses = [
+            "clash", "mihomo", "surge", "quantumult", "v2ray", "xray",
+            "sing-box", "shadow", "loon", "stash", "nekoray", "hiddify",
+            "proxyman", "charles", "privoxy", "tinyproxy"
+        ]
+        let knownPorts: Set<UInt16> = [7890, 7891, 7897, 6152, 6153, 9090, 1080, 1087, 10808, 10809, 8888, 8118, 20171]
+        let allListeners = listeners ?? scanListeners()
+
+        for svc in allListeners where svc.proto == "TCP" {
+            let lowerProc = svc.processName.lowercased()
+            let procMatches = knownProcesses.contains { lowerProc.contains($0) }
+            let portMatches = knownPorts.contains(svc.port)
+            guard procMatches || portMatches else { continue }
+            guard seenPorts.insert(svc.port).inserted else { continue }
+            let kind: String
+            switch svc.port {
+            case 1080, 6153, 7891, 10808: kind = "SOCKS5"
+            case 7890, 7897: kind = "Mixed"
+            default: kind = "HTTP/Proxy"
+            }
+            results.append(HotspotProxyCandidate(
+                kind: kind,
+                host: svc.isLoopbackOnly ? "127.0.0.1" : svc.bindAddress,
+                port: svc.port,
+                processName: svc.processName,
+                fromSystemProxy: false
+            ))
+        }
+
+        return results
+    }
+
     func scanListeners() -> [HotspotLocalListener] {
         var listeners: [HotspotLocalListener] = []
         var seen = Set<String>()
@@ -622,6 +793,9 @@ final class HotspotNetworkInspector: @unchecked Sendable {
 
 final class HotspotManager: @unchecked Sendable {
     static let privilegedFlag = "--hotspot-apply-nat"
+    static let syncPasswordFlag = "--hotspot-sync-password"
+    static let applyProxyFlag = "--hotspot-apply-proxy"
+    static let proxyPFAnchor = "com.apple/900.djonehub-hotspot"
 
     let inspector: HotspotNetworkInspector
     let configStore: LocalHotspotConfigStore
@@ -632,36 +806,88 @@ final class HotspotManager: @unchecked Sendable {
         self.configStore = configStore
     }
 
-    /// Handles `DJOneHub --hotspot-apply-nat <enable|disable> --config <path>` before SwiftUI launches.
+    /// Handles privileged hotspot CLI invocations before SwiftUI launches:
+    ///   - `--hotspot-apply-nat <enable|disable> --config <path> [--module-if <bsd>]`
+    ///   - `--hotspot-sync-password <push|pull> --config <path>`
+    ///   - `--hotspot-apply-proxy <enable|disable> --config <path>`
     /// Returns an exit status if handled, or `nil` for normal app startup.
     static func handlePrivilegedCLIIfRequested(arguments: [String] = CommandLine.arguments) -> Int32? {
-        guard let flagIdx = arguments.firstIndex(of: privilegedFlag) else { return nil }
-        let action = (flagIdx + 1 < arguments.count) ? arguments[flagIdx + 1] : ""
-        guard action == "enable" || action == "disable" else {
-            fputs("Invalid action for \(privilegedFlag): expected enable or disable\n", stderr)
-            return 1
-        }
-
         var configPath: String?
         if let cfgIdx = arguments.firstIndex(of: "--config"), cfgIdx + 1 < arguments.count {
             configPath = arguments[cfgIdx + 1]
         }
-        var moduleBSD: String?
-        if let modIdx = arguments.firstIndex(of: "--module-if"), modIdx + 1 < arguments.count {
-            moduleBSD = arguments[modIdx + 1]
-        }
-
         let store = configPath.map { LocalHotspotConfigStore(configURL: URL(fileURLWithPath: $0)) }
             ?? LocalHotspotConfigStore()
         let manager = HotspotManager(configStore: store)
-        let cfg = store.load()
-        let res = manager.applyPrivileged(config: cfg, enable: action == "enable", preferredModuleBSD: moduleBSD)
+
+        if let flagIdx = arguments.firstIndex(of: privilegedFlag) {
+            let action = (flagIdx + 1 < arguments.count) ? arguments[flagIdx + 1] : ""
+            guard action == "enable" || action == "disable" else {
+                fputs("Invalid action for \(privilegedFlag): expected enable or disable\n", stderr)
+                return 1
+            }
+            var moduleBSD: String?
+            if let modIdx = arguments.firstIndex(of: "--module-if"), modIdx + 1 < arguments.count {
+                moduleBSD = arguments[modIdx + 1]
+            }
+            let cfg = store.load()
+            let res = manager.applyPrivileged(config: cfg, enable: action == "enable", preferredModuleBSD: moduleBSD)
+            return printPrivilegedResult(res)
+        }
+
+        if let flagIdx = arguments.firstIndex(of: syncPasswordFlag) {
+            let direction = (flagIdx + 1 < arguments.count) ? arguments[flagIdx + 1] : ""
+            guard direction == "push" || direction == "pull" else {
+                fputs("Invalid action for \(syncPasswordFlag): expected push or pull\n", stderr)
+                return 1
+            }
+            let cfg = store.load()
+            let res = manager.syncPasswordPrivileged(config: cfg, pushToSystem: direction == "push")
+            return printPrivilegedResult(res)
+        }
+
+        if let flagIdx = arguments.firstIndex(of: applyProxyFlag) {
+            let action = (flagIdx + 1 < arguments.count) ? arguments[flagIdx + 1] : ""
+            guard action == "enable" || action == "disable" else {
+                fputs("Invalid action for \(applyProxyFlag): expected enable or disable\n", stderr)
+                return 1
+            }
+            let cfg = store.load()
+            let res = manager.applyProxyPrivileged(config: cfg, enable: action == "enable")
+            return printPrivilegedResult(res)
+        }
+
+        return nil
+    }
+
+    private static func printPrivilegedResult(_ res: HotspotActionResult) -> Int32 {
         switch res {
-        case .started(let bIf, let bIP, let ch, let band):
+        case .started(let bIf, let bIP, let ch, let band, let syncedPW, let syncedMdat, let appliedTUN):
             print("STARTED:\(bIf):\(bIP):\(ch ?? 0):\(band)")
+            if let pw = syncedPW {
+                print("SYNCED_PASSWORD:\(Data(pw.utf8).base64EncodedString())")
+            }
+            if let mdat = syncedMdat {
+                print("SYNCED_MDAT:\(mdat)")
+            }
+            if let tun = appliedTUN {
+                print("PROXY_TUN:\(tun)")
+            }
             return 0
         case .stopped(let off):
             print("STOPPED:wifiOff=\(off)")
+            return 0
+        case .passwordSynced(let pw, let mdat, let restarted):
+            print("PASSWORD_SYNCED:restarted=\(restarted)")
+            if let pw {
+                print("SYNCED_PASSWORD:\(Data(pw.utf8).base64EncodedString())")
+            }
+            if let mdat {
+                print("SYNCED_MDAT:\(mdat)")
+            }
+            return 0
+        case .proxyApplied(let tun):
+            print("PROXY_APPLIED:\(tun ?? "disabled")")
             return 0
         case .needsInitialWiFiOptionsSetup(let reason):
             print("NEEDS_WIFI_SETUP:\(reason)")
@@ -673,6 +899,18 @@ final class HotspotManager: @unchecked Sendable {
             fputs("\(msg)\n", stderr)
             return 1
         }
+    }
+
+    static func buildProxyPFRules(bridgeInterface: String, subnetCIDR: String, tunInterface: String) -> String {
+        """
+        no nat on \(tunInterface) inet from \(subnetCIDR) to \(subnetCIDR)
+        no nat on \(tunInterface) inet from \(subnetCIDR) to 224.0.0.0/4
+        no nat on \(tunInterface) inet from \(subnetCIDR) to 255.255.255.255/32
+        nat on \(tunInterface) inet from \(subnetCIDR) to !\(subnetCIDR) -> (\(tunInterface))
+        pass in quick on \(bridgeInterface) inet from \(subnetCIDR) to \(subnetCIDR) keep state
+        pass in quick on \(bridgeInterface) inet from \(subnetCIDR) to 224.0.0.0/4 no state
+        pass out quick on \(tunInterface) inet from (\(tunInterface)) to any keep state
+        """
     }
 
     static func buildNATDictionary(
@@ -767,6 +1005,9 @@ final class HotspotManager: @unchecked Sendable {
             configuredID: config.upstreamServiceID,
             preferredModuleBSD: preferredModuleBSD
         )
+        let wifiBSD = inspector.wifiInterfaceName()
+        var syncedPassword: String?
+        var syncedModDate: String?
 
         if enable {
             guard let up = upstream else {
@@ -782,7 +1023,6 @@ final class HotspotManager: @unchecked Sendable {
             Thread.sleep(forTimeInterval: 0.35)
 
             // Disassociate from any client Wi-Fi network so en0/ap1 can enter HostAP mode cleanly.
-            let wifiBSD = inspector.wifiInterfaceName()
             if let wifiIface = CWWiFiClient.shared().interface(withName: wifiBSD) ?? CWWiFiClient.shared().interface(),
                wifiIface.interfaceMode() == .station {
                 wifiIface.disassociate()
@@ -790,13 +1030,30 @@ final class HotspotManager: @unchecked Sendable {
             }
 
             _ = writeAirPortInternetSharingPrefs(config: effectiveConfig)
-            seedHostAPKeychainIfMissing(wifiBSD: wifiBSD, password: effectiveConfig.password)
+            // Keep System.keychain HostAP password synchronized with DJOneHub QR code:
+            // - If the user has never synced yet and didn't explicitly edit password, try reading the
+            //   existing System Settings password first so phones already saved don't lose access.
+            // - Otherwise write DJOneHub's password into System.keychain with trusted Apple system ACLs.
+            if !effectiveConfig.passwordModifiedLocally,
+               effectiveConfig.lastSyncedKeychainModDate == nil,
+               let existingSystemPW = readHostAPPasswordFromSystem(wifiBSD: wifiBSD) {
+                syncedPassword = existingSystemPW
+                syncedModDate = inspector.readHostAPKeychainModDate(wifiBSD: wifiBSD)
+            } else {
+                if writeHostAPPasswordToSystem(wifiBSD: wifiBSD, password: effectiveConfig.password) == nil {
+                    syncedPassword = effectiveConfig.password
+                    syncedModDate = inspector.readHostAPKeychainModDate(wifiBSD: wifiBSD)
+                }
+            }
 
             let prevNAT = inspector.readNATSnapshot()
             if prevNAT.enabled && inspector.findActiveHotspotBridge() == nil {
                 _ = writeNATPrefs(config: effectiveConfig, upstream: upstream, enable: false)
                 Thread.sleep(forTimeInterval: 0.35)
             }
+        } else {
+            // Always clean up managed hotspot PF proxy rules when stopping hotspot.
+            _ = clearProxyPFAnchor()
         }
 
         if let err = writeNATPrefs(config: effectiveConfig, upstream: upstream, enable: enable) {
@@ -818,11 +1075,25 @@ final class HotspotManager: @unchecked Sendable {
         for _ in 0..<40 {
             let st = inspector.detectHotspotStatus()
             if let bIf = st.bridgeInterface, let bIP = st.bridgeIPv4, st.isHotspotRunning {
+                var appliedTUN: String?
+                if effectiveConfig.proxyMode == .transparentTUN {
+                    if let tun = inspector.preferredProxyTUN(configuredName: effectiveConfig.proxyTUNInterface) {
+                        let cidr = Self.subnetCIDR(fromBridgeIP: bIP) ?? effectiveConfig.subnetCIDR
+                        if applyProxyPFAnchor(bridgeInterface: bIf, subnetCIDR: cidr, tunInterface: tun.name) == nil {
+                            appliedTUN = tun.name
+                        }
+                    }
+                } else {
+                    _ = clearProxyPFAnchor()
+                }
                 return .started(
                     bridgeInterface: bIf,
                     bridgeIP: bIP,
                     channel: st.channelNumber,
-                    band: st.bandDescription
+                    band: st.bandDescription,
+                    syncedPassword: syncedPassword,
+                    syncedModDate: syncedModDate,
+                    appliedProxyTUN: appliedTUN
                 )
             }
             Thread.sleep(forTimeInterval: 0.25)
@@ -906,15 +1177,163 @@ final class HotspotManager: @unchecked Sendable {
         }
 
         if enable {
+            let parsed = Self.parseKeyValueLines(out)
+            let syncedPW = parsed["SYNCED_PASSWORD"].flatMap { Data(base64Encoded: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+            let syncedMdat = parsed["SYNCED_MDAT"]
+            let appliedTUN = parsed["PROXY_TUN"]
             let st = inspector.detectHotspotStatus()
             if let bIf = st.bridgeInterface, let bIP = st.bridgeIPv4 {
-                return .started(bridgeInterface: bIf, bridgeIP: bIP, channel: st.channelNumber, band: st.bandDescription)
+                return .started(
+                    bridgeInterface: bIf,
+                    bridgeIP: bIP,
+                    channel: st.channelNumber,
+                    band: st.bandDescription,
+                    syncedPassword: syncedPW,
+                    syncedModDate: syncedMdat,
+                    appliedProxyTUN: appliedTUN
+                )
             }
             return .needsInitialWiFiOptionsSetup(reason: "配置已提交，如未看到热点信号请在系统设置「互联网共享 → Wi-Fi 选项」确认一次密码。")
         } else {
             let st = inspector.detectHotspotStatus()
             return .stopped(wifiPoweredOff: !st.wifiPowerOn)
         }
+    }
+
+    func syncPasswordPrivileged(config: LocalHotspotConfig, pushToSystem: Bool) -> HotspotActionResult {
+        guard geteuid() == 0 else {
+            return .requiresAdministrator(commandHint: "需要管理员授权以同步系统热点密码")
+        }
+        let wifiBSD = inspector.wifiInterfaceName()
+
+        if !pushToSystem {
+            guard let systemPW = readHostAPPasswordFromSystem(wifiBSD: wifiBSD) else {
+                return .failed("系统钥匙串 ACL 限制直接读取由「系统设置」创建的旧密码。请点击「同步此密码到系统设置」将软件密码写入系统，之后两者即可长期双向同步。")
+            }
+            let mdat = inspector.readHostAPKeychainModDate(wifiBSD: wifiBSD)
+            return .passwordSynced(password: systemPW, modDate: mdat, restartedHotspot: false)
+        }
+
+        do {
+            try config.validate()
+        } catch {
+            return .failed("配置校验失败：\(error.localizedDescription)")
+        }
+
+        _ = writeAirPortInternetSharingPrefs(config: config)
+        if let err = writeHostAPPasswordToSystem(wifiBSD: wifiBSD, password: config.password) {
+            return .failed(err)
+        }
+
+        let mdat = inspector.readHostAPKeychainModDate(wifiBSD: wifiBSD)
+        let current = inspector.detectHotspotStatus()
+        var restarted = false
+        if current.isHotspotRunning {
+            let upstream = inspector.preferredUpstream(configuredID: config.upstreamServiceID)
+            _ = writeNATPrefs(config: config, upstream: upstream, enable: false)
+            Thread.sleep(forTimeInterval: 0.6)
+            if writeNATPrefs(config: config, upstream: upstream, enable: true) == nil {
+                for _ in 0..<24 {
+                    let st = inspector.detectHotspotStatus()
+                    if st.isHotspotRunning, let bIf = st.bridgeInterface, let bIP = st.bridgeIPv4 {
+                        restarted = true
+                        if config.proxyMode == .transparentTUN,
+                           let tun = inspector.preferredProxyTUN(configuredName: config.proxyTUNInterface) {
+                            let cidr = Self.subnetCIDR(fromBridgeIP: bIP) ?? config.subnetCIDR
+                            _ = applyProxyPFAnchor(bridgeInterface: bIf, subnetCIDR: cidr, tunInterface: tun.name)
+                        }
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+            }
+        } else {
+            let upstream = inspector.preferredUpstream(configuredID: config.upstreamServiceID)
+            _ = writeNATPrefs(config: config, upstream: upstream, enable: false)
+        }
+
+        return .passwordSynced(password: config.password, modDate: mdat, restartedHotspot: restarted)
+    }
+
+    func syncPasswordWithGUIElevation(pushToSystem: Bool, configPath: String) -> HotspotActionResult {
+        guard let exePath = Bundle.main.executablePath, FileManager.default.isExecutableFile(atPath: exePath) else {
+            return .failed("无法定位当前应用可执行文件路径。")
+        }
+        let action = pushToSystem ? "push" : "pull"
+        let shellCmd = [
+            Self.shellSingleQuote(exePath),
+            Self.syncPasswordFlag,
+            action,
+            "--config",
+            Self.shellSingleQuote(configPath),
+        ].joined(separator: " ")
+        let appleScript = "do shell script \"\(Self.appleScriptEscape(shellCmd))\" with administrator privileges"
+        let res = HotspotShellHelper.run("/usr/bin/osascript", arguments: ["-e", appleScript], timeoutSeconds: 45)
+        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.exitCode != 0 {
+            if res.stderr.contains("-128") || res.stderr.lowercased().contains("canceled") || res.stderr.contains("取消") {
+                return .failed("已取消管理员授权。")
+            }
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(detail.isEmpty ? out : detail)
+        }
+        let parsed = Self.parseKeyValueLines(out)
+        let pw = parsed["SYNCED_PASSWORD"].flatMap { Data(base64Encoded: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+        let mdat = parsed["SYNCED_MDAT"]
+        let restarted = out.contains("restarted=true")
+        return .passwordSynced(password: pw, modDate: mdat, restartedHotspot: restarted)
+    }
+
+    func applyProxyPrivileged(config: LocalHotspotConfig, enable: Bool) -> HotspotActionResult {
+        guard geteuid() == 0 else {
+            return .requiresAdministrator(commandHint: "需要管理员授权以配置热点代理转发规则")
+        }
+        guard enable, config.proxyMode == .transparentTUN else {
+            if let err = clearProxyPFAnchor() {
+                return .failed(err)
+            }
+            return .proxyApplied(tunInterface: nil)
+        }
+
+        let st = inspector.detectHotspotStatus()
+        guard st.isHotspotRunning, let bIf = st.bridgeInterface, let bIP = st.bridgeIPv4 else {
+            return .failed("请先开启本地热点，再应用 TUN 透明代理转发。")
+        }
+        guard let tun = inspector.preferredProxyTUN(configuredName: config.proxyTUNInterface) else {
+            return .failed("未检测到活跃的代理 TUN 虚拟网卡（如 Quantumult X / Clash TUN / Surge 增强模式的 utun）。请先在本机开启代理 TUN 模式。")
+        }
+        let cidr = Self.subnetCIDR(fromBridgeIP: bIP) ?? config.subnetCIDR
+        if let err = applyProxyPFAnchor(bridgeInterface: bIf, subnetCIDR: cidr, tunInterface: tun.name) {
+            return .failed(err)
+        }
+        return .proxyApplied(tunInterface: tun.name)
+    }
+
+    func applyProxyWithGUIElevation(enable: Bool, configPath: String) -> HotspotActionResult {
+        guard let exePath = Bundle.main.executablePath, FileManager.default.isExecutableFile(atPath: exePath) else {
+            return .failed("无法定位当前应用可执行文件路径。")
+        }
+        let action = enable ? "enable" : "disable"
+        let shellCmd = [
+            Self.shellSingleQuote(exePath),
+            Self.applyProxyFlag,
+            action,
+            "--config",
+            Self.shellSingleQuote(configPath),
+        ].joined(separator: " ")
+        let appleScript = "do shell script \"\(Self.appleScriptEscape(shellCmd))\" with administrator privileges"
+        let res = HotspotShellHelper.run("/usr/bin/osascript", arguments: ["-e", appleScript], timeoutSeconds: 30)
+        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.exitCode != 0 {
+            if res.stderr.contains("-128") || res.stderr.lowercased().contains("canceled") || res.stderr.contains("取消") {
+                return .failed("已取消管理员授权。")
+            }
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(detail.isEmpty ? out : detail)
+        }
+        let parsed = Self.parseKeyValueLines(out)
+        let tun = parsed["PROXY_APPLIED"]
+        return .proxyApplied(tunInterface: (tun == nil || tun == "disabled") ? nil : tun)
     }
 
     @discardableResult
@@ -932,29 +1351,122 @@ final class HotspotManager: @unchecked Sendable {
         }
     }
 
-    private func seedHostAPKeychainIfMissing(wifiBSD: String, password: String) {
+    private func readHostAPPasswordFromSystem(wifiBSD: String) -> String? {
         let swapService = "com.apple.network.wlan.swap.ssid.\(wifiBSD)"
-        let exists = HotspotShellHelper.run(
+        let res = HotspotShellHelper.run(
             "/usr/bin/security",
-            arguments: ["find-generic-password", "-s", swapService, "/Library/Keychains/System.keychain"],
-            timeoutSeconds: 5
-        ).exitCode == 0
-        guard !exists else { return }
-        _ = HotspotShellHelper.run(
-            "/usr/bin/security",
-            arguments: [
-                "add-generic-password",
-                "-a", "AirPort",
-                "-s", swapService,
-                "-l", wifiBSD,
-                "-D", "Internet-sharing password",
-                "-w", password,
-                "-T", "/usr/libexec/airportd",
-                "-T", "/usr/libexec/InternetSharing",
-                "/Library/Keychains/System.keychain",
-            ],
+            arguments: ["find-generic-password", "-w", "-a", "AirPort", "-s", swapService, "/Library/Keychains/System.keychain"],
             timeoutSeconds: 5
         )
+        guard res.exitCode == 0 else { return nil }
+        let pw = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return pw.count >= 8 ? pw : nil
+    }
+
+    private func writeHostAPPasswordToSystem(wifiBSD: String, password: String) -> String? {
+        let swapService = "com.apple.network.wlan.swap.ssid.\(wifiBSD)"
+        _ = HotspotShellHelper.run(
+            "/usr/bin/security",
+            arguments: ["delete-generic-password", "-a", "AirPort", "-s", swapService, "/Library/Keychains/System.keychain"],
+            timeoutSeconds: 5
+        )
+        var args = [
+            "add-generic-password",
+            "-a", "AirPort",
+            "-s", swapService,
+            "-l", wifiBSD,
+            "-D", "Internet-sharing password",
+            "-w", password,
+        ]
+        let trustedApps = [
+            "/usr/libexec/airportd",
+            "/usr/libexec/InternetSharing",
+            "/System/Library/CoreServices/ControlCenter.app",
+            "/System/Library/ExtensionKit/Extensions/Sharing.appex/Contents/MacOS/Sharing",
+            "/System/Applications/System Settings.app",
+            "/usr/bin/security",
+        ]
+        for appPath in trustedApps where FileManager.default.fileExists(atPath: appPath) {
+            args.append("-T")
+            args.append(appPath)
+        }
+        args.append("/Library/Keychains/System.keychain")
+
+        let res = HotspotShellHelper.run("/usr/bin/security", arguments: args, timeoutSeconds: 8)
+        guard res.exitCode == 0 else {
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "写入系统钥匙串热点密码失败：\(detail.isEmpty ? "exit \(res.exitCode)" : detail)"
+        }
+        return nil
+    }
+
+    private func applyProxyPFAnchor(bridgeInterface: String, subnetCIDR: String, tunInterface: String) -> String? {
+        _ = HotspotShellHelper.run("/usr/sbin/sysctl", arguments: ["-w", "net.inet.ip.forwarding=1"], timeoutSeconds: 5)
+        let rules = Self.buildProxyPFRules(
+            bridgeInterface: bridgeInterface,
+            subnetCIDR: subnetCIDR,
+            tunInterface: tunInterface
+        ) + "\n"
+        let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("djonehub-hotspot-proxy-\(UUID().uuidString).pf")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        do {
+            try rules.write(to: tempURL, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+        } catch {
+            return "生成 PF 代理转发规则失败：\(error.localizedDescription)"
+        }
+
+        let loadRes = HotspotShellHelper.run(
+            "/sbin/pfctl",
+            arguments: ["-a", Self.proxyPFAnchor, "-f", tempURL.path],
+            timeoutSeconds: 8
+        )
+        guard loadRes.exitCode == 0 else {
+            let detail = loadRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "加载 PF 透明代理锚点失败：\(detail.isEmpty ? "exit \(loadRes.exitCode)" : detail)"
+        }
+
+        let infoOut = HotspotShellHelper.run("/sbin/pfctl", arguments: ["-s", "info"], timeoutSeconds: 5).stdout
+        if !infoOut.contains("Status: Enabled") {
+            _ = HotspotShellHelper.run("/sbin/pfctl", arguments: ["-e"], timeoutSeconds: 5)
+        }
+        return nil
+    }
+
+    private func clearProxyPFAnchor() -> String? {
+        let res = HotspotShellHelper.run(
+            "/sbin/pfctl",
+            arguments: ["-a", Self.proxyPFAnchor, "-F", "all"],
+            timeoutSeconds: 5
+        )
+        if res.exitCode != 0 {
+            let err = res.stderr.lowercased()
+            // Clearing a non-existent anchor is harmless.
+            if err.contains("no such") || err.contains("does not exist") || err.isEmpty {
+                return nil
+            }
+            return "清理 PF 热点代理规则失败：\(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+        return nil
+    }
+
+    private static func subnetCIDR(fromBridgeIP ip: String) -> String? {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        return "\(parts[0]).\(parts[1]).\(parts[2]).0/24"
+    }
+
+    private static func parseKeyValueLines(_ output: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let colon = trimmed.firstIndex(of: ":") else { continue }
+            let key = String(trimmed[..<colon])
+            let val = String(trimmed[trimmed.index(after: colon)...])
+            result[key] = val
+        }
+        return result
     }
 
     private func writeNATPrefs(config: LocalHotspotConfig, upstream: HotspotUpstreamService?, enable: Bool) -> String? {
@@ -1056,6 +1568,31 @@ final class HotspotNetworkDoctor: @unchecked Sendable {
             ))
         }
 
+        let pwSync = inspector.detectPasswordSyncState(config: config)
+        switch pwSync {
+        case .synced:
+            items.append(HotspotDiagnosticItem(
+                severity: .pass,
+                title: "二维码密码与系统设置已同步",
+                detail: "System.keychain 中的互联网共享密码与软件内配置一致。",
+                suggestion: nil
+            ))
+        case .outOfSync:
+            items.append(HotspotDiagnosticItem(
+                severity: .warn,
+                title: "软件密码与系统设置可能不同步",
+                detail: "系统钥匙串中的互联网共享密码修改时间与软件记录不一致，扫码连接可能密码错误。",
+                suggestion: "点击上方「同步密码到系统」或「从系统读取」保持一致。"
+            ))
+        case .systemNotConfigured:
+            items.append(HotspotDiagnosticItem(
+                severity: .warn,
+                title: "系统尚未保存热点密码",
+                detail: "System.keychain 中未找到互联网共享密码项。",
+                suggestion: "点击开启热点或「同步密码到系统」自动写入。"
+            ))
+        }
+
         if let preferred = inspector.preferredUpstream(
             configuredID: config.upstreamServiceID,
             preferredModuleBSD: preferredModuleBSD
@@ -1081,6 +1618,7 @@ final class HotspotNetworkDoctor: @unchecked Sendable {
             return parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2])" : nil
         } ?? config.subnetBase
         let routeInfo = inspector.detectVPNAndRoutes(hotspotSubnetBase: subnetBase)
+        let tunCandidates = inspector.listProxyTUNCandidates()
         if routeInfo.hasRouteConflict {
             items.append(HotspotDiagnosticItem(
                 severity: .fail,
@@ -1088,12 +1626,37 @@ final class HotspotNetworkDoctor: @unchecked Sendable {
                 detail: "热点网段 \(subnetBase).0/24 当前路由指向 \(routeInfo.hotspotRouteInterface ?? "未知")。",
                 suggestion: "请在代理软件（Quantumult X / Clash / Surge）跳过列表中添加下方规则。"
             ))
-        } else if !routeInfo.activeTUNInterfaces.isEmpty {
+        } else if config.proxyMode == .transparentTUN {
+            if let tun = inspector.preferredProxyTUN(configuredName: config.proxyTUNInterface) {
+                items.append(HotspotDiagnosticItem(
+                    severity: .pass,
+                    title: "热点透明代理目标就绪 (\(tun.name))",
+                    detail: "已识别本机代理 TUN \(tun.displayLabel)，且热点内网 \(subnetBase).0/24 保持直连不影响 O+互联。",
+                    suggestion: nil
+                ))
+            } else {
+                items.append(HotspotDiagnosticItem(
+                    severity: .warn,
+                    title: "已启用 TUN 透明代理，但未检测到活跃代理 TUN",
+                    detail: "当前没有可用的 utun IPv4 代理接口，热点设备将暂走直连。",
+                    suggestion: "请先在本机启动 Quantumult X / Clash TUN / Surge 增强模式，再点击「应用代理转发」。"
+                ))
+            }
+        } else if config.proxyMode == .portBridge {
+            let bIP = status.bridgeIPv4 ?? "\(subnetBase).1"
+            items.append(HotspotDiagnosticItem(
+                severity: .pass,
+                title: "热点代理端口桥接已配置",
+                detail: "热点设备可将 Wi-Fi HTTP 代理设为 \(bIP):\(config.proxyBridgeListenPort)（转发至 127.0.0.1:\(config.proxyBridgeTargetPort)）。",
+                suggestion: nil
+            ))
+        } else if !tunCandidates.isEmpty {
+            let bestTUN = tunCandidates[0]
             items.append(HotspotDiagnosticItem(
                 severity: .warn,
-                title: "检测到活跃代理/TUN 接口 (\(routeInfo.globalPrimaryInterface ?? routeInfo.activeTUNInterfaces[0].name))",
-                detail: "热点网段路由正常，但建议在代理软件跳过热点网段与组播，确保 O+互联 局域网发现无延迟。",
-                suggestion: "点击下方「复制代理跳过规则」并添加到代理配置。"
+                title: "检测到本机代理 TUN (\(bestTUN.name))，热点当前未走代理",
+                detail: "热点内网路由正常（不影响 O+互联）。如需让连入热点的设备也走本机代理，可在上方开启「热点走本机代理 → TUN 透明代理」。",
+                suggestion: "打开上方「热点走本机代理」选择 TUN 透明代理并应用即可。"
             ))
         } else {
             items.append(HotspotDiagnosticItem(

@@ -15,6 +15,7 @@ struct LocalHotspotView: View {
                 }
 
                 statusAndRadioPanel
+                proxyForwardingPanel
                 clientsAndOPlusPanel
                 localServicesPanel
                 diagnosticsPanel
@@ -141,20 +142,37 @@ struct LocalHotspotView: View {
                     Text("热点名称 (SSID)")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    TextField("DJOneHub-Hotspot", text: $hotspot.config.ssid)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 280)
-                        .disabled(hotspot.isBusy)
+                    TextField("DJOneHub-Hotspot", text: Binding(
+                        get: { hotspot.config.ssid },
+                        set: {
+                            guard $0 != hotspot.config.ssid else { return }
+                            hotspot.config.ssid = $0
+                            hotspot.markPasswordOrSSIDEdited()
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 280)
+                    .disabled(hotspot.isBusy)
                 }
 
                 GridRow {
                     Text("WPA2 密码")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    TextField("至少 8 位密码", text: $hotspot.config.password)
+                    HStack(spacing: 8) {
+                        TextField("至少 8 位密码", text: Binding(
+                            get: { hotspot.config.password },
+                            set: {
+                                guard $0 != hotspot.config.password else { return }
+                                hotspot.config.password = $0
+                                hotspot.markPasswordOrSSIDEdited()
+                            }
+                        ))
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 280)
+                        .frame(maxWidth: 220)
                         .disabled(hotspot.isBusy)
+                        passwordSyncBadge
+                    }
                 }
 
                 GridRow {
@@ -224,14 +242,28 @@ struct LocalHotspotView: View {
             }
             .font(.callout)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button(hotspot.showQRCode ? "隐藏扫码二维码" : "显示手机扫码二维码") {
                     hotspot.saveConfig()
                     hotspot.showQRCode.toggle()
                 }
                 .controlSize(.small)
 
-                Button("系统互联网共享设置") {
+                Button("同步密码到系统") {
+                    hotspot.syncPasswordWithSystem(pushToSystem: true)
+                }
+                .controlSize(.small)
+                .disabled(hotspot.isBusy)
+                .help("将软件内的热点名称与密码写入系统设置与钥匙串（运行中会自动平滑重启热点生效），保证扫码密码与系统设置一致")
+
+                Button("从系统读取") {
+                    hotspot.syncPasswordWithSystem(pushToSystem: false)
+                }
+                .controlSize(.small)
+                .disabled(hotspot.isBusy)
+                .help("尝试从系统钥匙串读取「互联网共享」密码到本软件与二维码")
+
+                Button("系统共享设置") {
                     HotspotManager.openSystemSharingSettings()
                 }
                 .controlSize(.small)
@@ -260,20 +292,167 @@ struct LocalHotspotView: View {
                             .frame(width: 148, height: 148)
                             .background(Color.white)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("手机扫码直连热点")
-                                .font(.callout.bold())
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 8) {
+                                Text("手机扫码直连热点")
+                                    .font(.callout.bold())
+                                passwordSyncBadge
+                            }
                             Text("名称：\(hotspot.config.ssid)")
                                 .font(.caption.monospaced())
                             Text("密码：\(hotspot.config.password)")
                                 .font(.caption.monospaced())
-                            Text("连接后可直接与本机 O+互联 及下方已暴露的本地服务互通。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            if hotspot.passwordSyncState != .synced {
+                                Text("提示：当前密码尚未与系统设置同步，请点击上方「同步密码到系统」后再扫码。")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("密码已与系统设置同步；连接后可直接与本机 O+互联 及本地服务互通。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                     }
                 }
+            }
+        }
+        .hotspotPanel()
+    }
+
+    // MARK: - Hotspot Proxy Forwarding
+
+    private var proxyForwardingPanel: some View {
+        let bridgeIP = hotspot.status.bridgeIPv4 ?? hotspot.config.gatewayIP
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("热点走本机代理")
+                        .font(.headline)
+                    Text("本机开启代理软件（Quantumult X / Clash / Surge 等）时，让连入热点的手机/设备共享本机代理，同时保持 O+互联 与热点内网直连。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                proxyStatusBadge
+            }
+
+            Divider()
+
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 10) {
+                GridRow {
+                    Text("代理模式")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Picker("代理模式", selection: $hotspot.config.proxyMode) {
+                        ForEach(HotspotProxyMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 380)
+                    .disabled(hotspot.isBusy)
+                }
+
+                if hotspot.config.proxyMode == .transparentTUN {
+                    GridRow {
+                        Text("本机代理 TUN")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Picker("本机代理 TUN", selection: Binding(
+                            get: { hotspot.config.proxyTUNInterface ?? "" },
+                            set: { hotspot.config.proxyTUNInterface = $0.isEmpty ? nil : $0 }
+                        )) {
+                            if let autoTUN = hotspot.proxyTUNCandidates.first(where: \.isLikelyProxyTUN) ?? hotspot.proxyTUNCandidates.first {
+                                Text("自动检测（当前：\(autoTUN.displayLabel)）").tag("")
+                            } else {
+                                Text("自动检测（当前未发现活跃代理 TUN）").tag("")
+                            }
+                            ForEach(hotspot.proxyTUNCandidates) { tun in
+                                Text(tun.displayLabel).tag(tun.name)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 380)
+                        .disabled(hotspot.isBusy)
+                    }
+                }
+
+                if hotspot.config.proxyMode == .portBridge {
+                    GridRow {
+                        Text("本机代理端口")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("7890", text: $hotspot.proxyTargetPortInput)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 90)
+                                .disabled(hotspot.isBusy)
+                            Text("→ 热点暴露端口")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("7890", text: $hotspot.proxyListenPortInput)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 90)
+                                .disabled(hotspot.isBusy)
+                        }
+                    }
+                }
+            }
+
+            if hotspot.config.proxyMode == .transparentTUN {
+                Text("通过独立 PF 锚点（com.apple/900.djonehub-hotspot）将热点公网与 Fake-IP 流量透明 NAT 至本机代理 TUN，手机无需手动设置代理；关闭热点或切回直连时自动清理规则。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if hotspot.config.proxyMode == .portBridge {
+                if !hotspot.localProxies.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("检测到本机代理：")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(hotspot.localProxies.prefix(4)) { cand in
+                            Button(cand.displayLabel) {
+                                hotspot.selectDetectedLocalProxy(cand)
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                HStack(spacing: 10) {
+                    Text("手机 Wi-Fi 手动 HTTP 代理：服务器 \(bridgeIP)  端口 \(hotspot.config.proxyBridgeListenPort)（免管理员权限，仅限热点内网访问）")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button(hotspot.copiedProxyAddress ? "已复制" : "复制地址") {
+                        hotspot.copyBridgeProxyAddress()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button(hotspot.config.proxyMode == .disabled ? "应用关闭代理" : "保存并应用代理转发") {
+                    hotspot.applyHotspotProxyMode()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(hotspot.isBusy)
+
+                if hotspot.config.proxyMode == .transparentTUN,
+                   hotspot.status.isHotspotRunning,
+                   let applied = hotspot.appliedProxyTUN {
+                    Label("已生效：\(hotspot.status.bridgeInterface ?? "bridge100") → \(applied)", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                } else if hotspot.config.proxyMode == .portBridge,
+                          hotspot.status.isHotspotRunning {
+                    Label("桥接监听中：\(bridgeIP):\(hotspot.config.proxyBridgeListenPort)", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                Spacer()
             }
         }
         .hotspotPanel()
@@ -503,6 +682,52 @@ struct LocalHotspotView: View {
             Text(hotspot.status.isHotspotRunning ? "运行中" : "已关闭")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(hotspot.status.isHotspotRunning ? .primary : .secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .clipShape(Capsule())
+    }
+
+    private var passwordSyncBadge: some View {
+        let isSynced = (hotspot.passwordSyncState == .synced)
+        let text: String
+        switch hotspot.passwordSyncState {
+        case .synced: text = "已与系统同步"
+        case .outOfSync: text = "与系统不同步"
+        case .systemNotConfigured: text = "系统未写入"
+        }
+        return HStack(spacing: 4) {
+            Image(systemName: isSynced ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(isSynced ? Color.green : Color.orange)
+            Text(text)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(isSynced ? Color.secondary : Color.orange)
+        }
+    }
+
+    private var proxyStatusBadge: some View {
+        let active: Bool
+        let text: String
+        switch hotspot.config.proxyMode {
+        case .disabled:
+            active = false
+            text = "直连"
+        case .transparentTUN:
+            active = (hotspot.appliedProxyTUN != nil && hotspot.status.isHotspotRunning)
+            text = active ? "TUN 已转发 (\(hotspot.appliedProxyTUN ?? ""))" : "TUN 待应用"
+        case .portBridge:
+            active = hotspot.status.isHotspotRunning
+            text = active ? "端口桥接运行中" : "端口桥接待启动"
+        }
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(active ? Color.green : Color.secondary)
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(active ? .primary : .secondary)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
