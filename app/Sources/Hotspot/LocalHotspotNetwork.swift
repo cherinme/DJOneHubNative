@@ -667,10 +667,13 @@ final class HotspotNetworkInspector: @unchecked Sendable {
             }
         }
 
-        let tcp10152OK = Self.probeLocalTCPPort(10152, timeoutMs: 150)
         let all = listeners ?? scanListeners()
+        let tcp10152OK = Self.isLocalTCPPortListening(10152, in: all)
+            || (daemonPID != nil && Self.isLocalTCPPortBoundPassively(10152))
         let oppoPorts = all.filter {
-            $0.processName.lowercased().contains("o+connect") || $0.processName.lowercased().contains("oppo")
+            $0.processName.lowercased().contains("o+connect")
+                || $0.processName.lowercased().contains("oppo")
+                || (daemonPID != nil && $0.pid == daemonPID)
         }
 
         return HotspotOPlusConnectStatus(
@@ -683,35 +686,39 @@ final class HotspotNetworkInspector: @unchecked Sendable {
         )
     }
 
-    static func probeLocalTCPPort(_ port: UInt16, timeoutMs: Int32 = 150) -> Bool {
+    /// Passively checks whether a local TCP port is in `LISTEN` state from the already-collected
+    /// `lsof`/`netstat` listener snapshot.
+    static func isLocalTCPPortListening(_ port: UInt16, in listeners: [HotspotLocalListener]) -> Bool {
+        listeners.contains { $0.proto == "TCP" && $0.port == port }
+    }
+
+    /// Passively checks whether a local TCP port is already bound by attempting a non-reusable
+    /// `bind(0.0.0.0:port)` (never calling `listen()` or `connect()`).
+    ///
+    /// Why not `connect()`? `O+Connect Service` (TCP 10152) leaks an accepted socket FD every time
+    /// a probe connects and disconnects without completing the SCP handshake, eventually hitting
+    /// `Too many open files (os error 24)`, permanently killing `/tmp/oplus-dsp-ipc` and breaking
+    /// O+Connect pairing QR code generation. `bind()` checks kernel port ownership in microseconds
+    /// without sending packets, touching the accept queue, or leaking any FDs.
+    static func isLocalTCPPortBoundPassively(_ port: UInt16) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-
-        let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY)
 
+        errno = 0
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        if rc == 0 { return true }
-        guard errno == EINPROGRESS else { return false }
-
-        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        let pr = poll(&pfd, 1, timeoutMs)
-        guard pr > 0 else { return false }
-        var soErr: Int32 = 0
-        var len = socklen_t(MemoryLayout<Int32>.size)
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
-        return soErr == 0
+        if rc == 0 { return false }
+        return errno == EADDRINUSE
     }
 
     static func parseLsofOutput(_ output: String) -> [HotspotLocalListener] {
